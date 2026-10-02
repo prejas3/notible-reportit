@@ -20,6 +20,8 @@ import plugin, {
   splitInlineImages,
   reportModel,
   tiptapToMarkdown,
+  taskTableMarkdown,
+  whiteboardToMarkdown,
 } from "./main.js";
 
 const source = readFileSync(new URL("./main.js", import.meta.url), "utf8");
@@ -336,3 +338,26 @@ console.log("tables ok");
 }
 assert.match(source, /uris\.set\(DIAGRAM_KEY \+ source, asXml\(svg\)\)/, "Mermaid SVG must be rewritten as XML: an <img> refuses its unclosed <br> (0.1.14 printed a broken picture)");
 console.log("diagrams ok");
+
+
+// --- 0.1.16 (P2): a whiteboard reads as an outline, not raw JSON; tasks can be one table.
+{
+  const board = { version: 1, nodes: [
+    { id: "s", kind: "section", text: "Ideas", x: 0, y: 0, width: 500, height: 300 },
+    { id: "a", kind: "card", text: "Pack boxes", x: 10, y: 10, width: 100, height: 50 },
+    { id: "t", kind: "table", rows: [["Room", "Boxes"], ["Kitchen", "12"]], x: 10, y: 100, width: 200, height: 80 },
+    { id: "b", kind: "card", text: "Book the van", x: 600, y: 10, width: 100, height: 50 },
+  ], edges: [{ id: "e", from: "a", to: "b" }], viewport: { x: 0, y: 0, zoom: 1 } };
+  const md = tiptapToMarkdown(JSON.stringify(board));
+  assert.ok(!md.includes('"nodes"'), "no raw JSON");
+  assert.match(md, /### Ideas/);
+  assert.ok(md.indexOf("Pack boxes") < md.indexOf("Book the van"), "cards in a section come first");
+  assert.match(md, /\| Kitchen \| 12 \|/, "a table stays a table");
+  assert.match(md, /Pack boxes → Book the van/, "arrows are listed");
+  assert.equal(whiteboardToMarkdown({ version: 1, nodes: [], edges: [] }), "This whiteboard is empty.");
+  const table = taskTableMarkdown([{ id: "1", title: "Write | brief" }], new Map([["1", { status: "in-progress", priority: "high", due: "2026-10-05T09:00" }]]));
+  assert.match(table, /\| Write \/ brief \| In progress \| High \| 2026-10-05 \|/);
+  assert.equal(renderMarkdown(table).filter((block) => block.kind === "table").length, 1, "renders as one table");
+  assert.ok(source.includes('["status", "priority", "due"]'), "status, priority and due are on by default");
+}
+console.log("0.1.16 ok");

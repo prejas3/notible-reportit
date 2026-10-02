@@ -158,6 +158,54 @@ function nodeToMarkdown(node, listCtx = null, indexInList = 0) {
   }
 }
 
+/** Tasks and issues as one Markdown table: title, status, priority, due. */
+export function taskTableMarkdown(objects, valuesById) {
+  const cell = (value) => String(value ?? "").replace(/\|/g, "/").replace(/\s+/g, " ").trim() || "—";
+  const nice = (value) => { const text = cell(value); return text === "—" ? text : text.charAt(0).toUpperCase() + text.slice(1).replace(/-/g, " "); };
+  const rows = objects.filter(Boolean).map((o) => {
+    const v = valuesById.get(o.id) ?? {};
+    return `| ${cell(o.title)} | ${nice(v.status)} | ${nice(v.priority)} | ${cell(String(v.due ?? "").slice(0, 10))} |`;
+  });
+  return ["| Title | Status | Priority | Due |", "| --- | --- | --- | --- |", ...rows].join("\n");
+}
+
+/**
+ * A whiteboard's JSON → a readable outline: each section with the cards inside it, the cards
+ * outside any section, tables as tables, then the arrows between them. Before 0.1.16 a whiteboard
+ * printed as one paragraph of raw JSON.
+ */
+export function whiteboardToMarkdown(doc) {
+  const nodes = Array.isArray(doc.nodes) ? doc.nodes : [];
+  const label = (node) => String(node.text ?? "").replace(/\s+/g, " ").trim()
+    || (node.kind === "image" ? "(picture)" : node.kind === "note" ? "(linked note)" : node.kind === "table" ? "(table)" : "(empty card)");
+  const inside = (outer, node) => node.x >= outer.x && node.y >= outer.y && node.x + node.width <= outer.x + outer.width && node.y + node.height <= outer.y + outer.height;
+  const sections = nodes.filter((node) => node.kind === "section");
+  const items = nodes.filter((node) => node.kind !== "section");
+  // Top to bottom, then left to right: the order a person reads a board in.
+  const byPosition = (a, b) => (a.y - b.y) || (a.x - b.x);
+  const itemLines = (list) => list.sort(byPosition).flatMap((node) => {
+    if (node.kind === "table" && Array.isArray(node.rows) && node.rows.length) {
+      const [head, ...body] = node.rows;
+      const row = (cells) => `| ${cells.map((cell) => String(cell ?? "").replace(/\|/g, "/")).join(" | ")} |`;
+      return ["", row(head), row(head.map(() => "---")), ...body.map(row), ""];
+    }
+    return [`- ${label(node)}`];
+  });
+  const lines = [];
+  const placed = new Set();
+  for (const section of sections.sort(byPosition)) {
+    const own = items.filter((node) => !placed.has(node) && inside(section, node));
+    own.forEach((node) => placed.add(node));
+    lines.push(`### ${label(section)}`, "", ...itemLines(own), "");
+  }
+  const loose = items.filter((node) => !placed.has(node));
+  if (loose.length) lines.push(...(sections.length ? ["### Other cards", ""] : []), ...itemLines(loose), "");
+  const names = new Map(nodes.map((node) => [node.id, label(node)]));
+  const edges = (Array.isArray(doc.edges) ? doc.edges : []).filter((edge) => names.has(edge.from) && names.has(edge.to));
+  if (edges.length) lines.push("**Connections**", "", ...edges.map((edge) => `- ${names.get(edge.from)} → ${names.get(edge.to)}${edge.label ? ` (${edge.label})` : ""}`), "");
+  return lines.join("\n").trim() || "This whiteboard is empty.";
+}
+
 /** Tiptap-shaped `{"type":"doc",...}` JSON → Markdown text. Any other string
  *  (already Markdown, or not JSON at all) is returned unchanged. */
 export function tiptapToMarkdown(raw) {
@@ -165,6 +213,7 @@ export function tiptapToMarkdown(raw) {
   if (!str.trimStart().startsWith("{")) return str;
   let doc;
   try { doc = JSON.parse(str); } catch { return str; }
+  if (doc && doc.version === 1 && Array.isArray(doc.nodes)) return whiteboardToMarkdown(doc);
   if (!doc || doc.type !== "doc" || !Array.isArray(doc.content)) return str;
   return doc.content.map((node) => nodeToMarkdown(node)).join("\n").trimEnd();
 }
@@ -933,7 +982,9 @@ function mountSurface(context, { container }) {
     let footerLogoUri = typeof mem.footerLogoUri === "string" && mem.footerLogoUri.startsWith("data:image/") ? mem.footerLogoUri : "";
     const coverLogos = [0, 1].map((i) => typeof mem.coverLogos?.[i] === "string" ? mem.coverLogos[i] : "");
     const selectedIds = Array.isArray(mem.selectedIds) ? mem.selectedIds.filter((id) => pool.some((o) => o.id === id)) : []; // ordered
-    const selectedPropKeys = new Set(Array.isArray(mem.propKeys) ? mem.propKeys.filter((key) => propertyCatalog.some((p) => p.key === key)) : []);
+    const selectedPropKeys = new Set(Array.isArray(mem.propKeys)
+      ? mem.propKeys.filter((key) => propertyCatalog.some((p) => p.key === key))
+      : ["status", "priority", "due"].filter((key) => propertyCatalog.some((p) => p.key === key)));
     const filters = {
       types: new Set(Array.isArray(mem.types) ? mem.types : []),
       container: typeof mem.container === "string" ? mem.container : "",
@@ -956,6 +1007,7 @@ function mountSurface(context, { container }) {
         selectedIds: [...selectedIds],
         propKeys: [...selectedPropKeys],
         showType: showType.checked,
+        taskTable: taskTable.checked,
       };
     };
 
@@ -1172,6 +1224,8 @@ function mountSurface(context, { container }) {
     // removed) — it reappears, still checked, if a matching note comes back.
     const showType = el("input", { type: "checkbox", checked: mem.showType !== false });
     showType.addEventListener("change", saveMemory);
+    const taskTable = el("input", { type: "checkbox", checked: mem.taskTable === true });
+    taskTable.addEventListener("change", saveMemory);
     const propertyChips = el("div", { className: "reportit-typechips" });
     function renderPropertyChips() {
       propertyChips.replaceChildren();
@@ -1191,6 +1245,7 @@ function mountSurface(context, { container }) {
     const propertiesDetails = el("details", { className: "reportit-type-filter", hidden: propertyCatalog.length === 0 }, [
       el("summary", { textContent: "Properties to include" }),
       el("label", { className: "reportit-select-all" }, [showType, textNode("Show note type (Task, Project, …)")]),
+      el("label", { className: "reportit-select-all" }, [taskTable, textNode("Tasks and issues as one table (title, status, priority, due)")]),
       propertyChips,
     ]);
     const pickList = el("div", { className: "reportit-list reportit-picklist" });
@@ -1430,13 +1485,19 @@ function mountSurface(context, { container }) {
       builder.inert = true;
       genNote.textContent = "Building the report…";
       try {
-      const sections = selectedIds.map((id) => {
+      const asTable = taskTable.checked ? selectedIds.filter((id) => ["task", "issue"].includes(byId.get(id)?.type)) : [];
+      const sections = selectedIds.flatMap((id) => {
         const o = byId.get(id);
+        if (asTable.includes(id)) {
+          // One table in place of the first task; the others leave their own pages.
+          if (id !== asTable[0]) return [];
+          return [{ title: "Tasks and issues", type: "", blocks: normalizeHeadings(renderMarkdown(taskTableMarkdown(asTable.map((taskId) => byId.get(taskId)), propertyValuesById))), properties: [] }];
+        }
         const values = propertyValuesById.get(id) ?? {};
         const properties = propertyCatalog
           .filter((p) => selectedPropKeys.has(p.key) && values[p.key] !== undefined)
           .map((p) => ({ label: p.label, value: String(values[p.key]) }));
-        return { title: o.title, type: showType.checked ? typeLabel(o.type) : "", blocks: normalizeHeadings(renderMarkdown(tiptapToMarkdown(o.content))), properties };
+        return [{ title: o.title, type: showType.checked ? typeLabel(o.type) : "", blocks: normalizeHeadings(renderMarkdown(tiptapToMarkdown(o.content))), properties }];
       });
       const refs = [...new Set(sections.flatMap((s) => mediaRefsIn(s.blocks)))];
       const total = refs.length;
@@ -1669,9 +1730,9 @@ export default {
   manifest: {
     id: "notible.reportit",
     name: "ReportIt",
-    version: "0.1.15",
+    version: "0.1.16",
     apiVersion: "1.14",
-    description: "Assemble chosen notes, issues and tasks — any types, any order — into one uniform report with a title you set, and print it to PDF. It never changes your notes: it lays out their titles and bodies as a coherent document with a cover, a table of contents and consistent typography. For a client or a manager, not a raw export.",
+    description: "Turn chosen notes, tasks and issues into one tidy PDF report with a cover, contents and page numbers. Your notes stay as they are.",
     author: "Notible",
     permissions: ["data.read", "media.read", "workspace.ui"],
   },
