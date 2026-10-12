@@ -18,6 +18,27 @@
  * One ES module, no build step, no dependencies, no network.
  */
 
+// I18N (Hive #28): every UI string goes through t(); Polish is in
+// locales/pl.json (checked by scripts/plugin-locale-check.mjs). English until
+// onload() hands t over to Core's translator, which also follows a language
+// change. tr() only marks a module-level label that is passed to t() later.
+let t = (key, values) => (values ? key.replace(/\{(\w+)\}/g, (whole, name) => (name in values ? String(values[name]) : whole)) : key);
+const tr = (key) => key;
+
+// I18N (Hive #55): text for a count. An `extra` key ("...#few") exists only in
+// locale files, so English never shows it; an untranslated one falls back to one/other.
+export const pluralText = (t, forms, count, locale, values) => {
+  const category = new Intl.PluralRules(locale || "en").select(count);
+  const extra = forms.extra?.[category];
+  return t(extra && t(extra) !== extra ? extra : category === "one" ? forms.one : forms.other, values);
+};
+export const SECTIONS = { one: tr("{count} section"), other: tr("{count} sections"), extra: { few: tr("{count} sections#few") } };
+const A4_PAGES = {
+  one: tr("{count} A4 page · Print at 100% scale, A4, with browser headers and footers off."),
+  other: tr("{count} A4 pages · Print at 100% scale, A4, with browser headers and footers off."),
+  extra: { few: tr("{count} A4 pages · Print at 100% scale, A4, with browser headers and footers off.#few") },
+};
+
 // ------------------------------------------------------------ the markdown AST
 //
 // Block =
@@ -166,7 +187,7 @@ export function taskTableMarkdown(objects, valuesById) {
     const v = valuesById.get(o.id) ?? {};
     return `| ${cell(o.title)} | ${nice(v.status)} | ${nice(v.priority)} | ${cell(String(v.due ?? "").slice(0, 10))} |`;
   });
-  return ["| Title | Status | Priority | Due |", "| --- | --- | --- | --- |", ...rows].join("\n");
+  return [t("| Title | Status | Priority | Due |"), "| --- | --- | --- | --- |", ...rows].join("\n");
 }
 
 /**
@@ -177,7 +198,7 @@ export function taskTableMarkdown(objects, valuesById) {
 export function whiteboardToMarkdown(doc) {
   const nodes = Array.isArray(doc.nodes) ? doc.nodes : [];
   const label = (node) => String(node.text ?? "").replace(/\s+/g, " ").trim()
-    || (node.kind === "image" ? "(picture)" : node.kind === "note" ? "(linked note)" : node.kind === "table" ? "(table)" : "(empty card)");
+    || (node.kind === "image" ? t("(picture)") : node.kind === "note" ? t("(linked note)") : node.kind === "table" ? t("(table)") : t("(empty card)"));
   const inside = (outer, node) => node.x >= outer.x && node.y >= outer.y && node.x + node.width <= outer.x + outer.width && node.y + node.height <= outer.y + outer.height;
   const sections = nodes.filter((node) => node.kind === "section");
   const items = nodes.filter((node) => node.kind !== "section");
@@ -202,8 +223,8 @@ export function whiteboardToMarkdown(doc) {
   if (loose.length) lines.push(...(sections.length ? ["### Other cards", ""] : []), ...itemLines(loose), "");
   const names = new Map(nodes.map((node) => [node.id, label(node)]));
   const edges = (Array.isArray(doc.edges) ? doc.edges : []).filter((edge) => names.has(edge.from) && names.has(edge.to));
-  if (edges.length) lines.push("**Connections**", "", ...edges.map((edge) => `- ${names.get(edge.from)} → ${names.get(edge.to)}${edge.label ? ` (${edge.label})` : ""}`), "");
-  return lines.join("\n").trim() || "This whiteboard is empty.";
+  if (edges.length) lines.push(t("**Connections**"), "", ...edges.map((edge) => `- ${names.get(edge.from)} → ${names.get(edge.to)}${edge.label ? ` (${edge.label})` : ""}`), "");
+  return lines.join("\n").trim() || t("This whiteboard is empty.");
 }
 
 /** Tiptap-shaped `{"type":"doc",...}` JSON → Markdown text. Any other string
@@ -410,7 +431,7 @@ export function diagramSourcesIn(blocks) {
 /** The table of contents is section titles, in order — no page numbers (the
  *  print engine cannot tell us where pages land). */
 export function buildTocModel(sectionTitles) {
-  return (Array.isArray(sectionTitles) ? sectionTitles : []).map((title) => String(title ?? "Untitled"));
+  return (Array.isArray(sectionTitles) ? sectionTitles : []).map((title) => String(title ?? t("Untitled")));
 }
 
 /** The whole report as a plain object the DOM layer renders. Not a string,
@@ -418,7 +439,7 @@ export function buildTocModel(sectionTitles) {
 export function reportModel({ title, description, dateText, sections, footer, coverLogos }) {
   const list = Array.isArray(sections) ? sections : [];
   const normalized = list.map((s) => ({
-    title: String(s.title ?? "").trim() || "Untitled",
+    title: String(s.title ?? "").trim() || t("Untitled"),
     type: String(s.type ?? ""),
     blocks: Array.isArray(s.blocks) ? s.blocks : [],
     properties: (Array.isArray(s.properties) ? s.properties : [])
@@ -428,7 +449,7 @@ export function reportModel({ title, description, dateText, sections, footer, co
   const f = footer && typeof footer === "object" ? footer : {};
   return {
     cover: {
-      title: String(title ?? "").trim() || "Report",
+      title: String(title ?? "").trim() || t("Report"),
       dateText: String(dateText ?? ""),
       description: String(description ?? "").trim(),
       logos: (Array.isArray(coverLogos) ? coverLogos : []).slice(0, 2).filter((uri) => /^data:image\/(png|jpeg|webp|gif);base64,/i.test(uri)),
@@ -511,7 +532,7 @@ function renderBlocks(blocks, dataUris) {
       // Drawn by Core before layout (see drawDiagrams). As an <img>, never
       // parsed into the page: nothing inside the SVG can run.
       const svg = dataUris.get(DIAGRAM_KEY + block.text);
-      const img = el("img", { className: "rp-diagram", alt: "Diagram" });
+      const img = el("img", { className: "rp-diagram", alt: t("Diagram") });
       const width = Number(svg.match(/viewBox="[\d.-]+ [\d.-]+ ([\d.]+) /)?.[1]);
       if (width > 0) img.style.width = `${width}px`;
       img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
@@ -546,10 +567,10 @@ function renderBlocks(blocks, dataUris) {
         const isExternal = /^[a-z][a-z0-9+.-]*:\/\//i.test(String(block.src)) || String(block.src).includes("/");
         const p = el("p", { className: "rp-img-missing" });
         p.textContent = MEDIA_REF.test(String(block.src))
-          ? `[image unavailable: ${block.alt || "unnamed"}]`
+          ? t("[image unavailable: {name}]", { name: block.alt || t("unnamed") })
           : isExternal
-            ? `[external image: ${block.alt || block.src}]`
-            : `[image unavailable: ${block.alt || "unnamed"}]`;
+            ? t("[external image: {name}]", { name: block.alt || block.src })
+            : t("[image unavailable: {name}]", { name: block.alt || t("unnamed") });
         frag.append(p);
       }
     }
@@ -599,7 +620,7 @@ async function renderReport(model, dataUris, measurementHost) {
     page.append(content);
     doc.append(page);
     pages.push(page);
-    if (continuedContents) content.append(el("h2", { className: "rp-toc-title", textContent: "Contents · continued" }));
+    if (continuedContents) content.append(el("h2", { className: "rp-toc-title", textContent: t("Contents · continued") }));
     return content;
   };
   const fits = () => content.scrollHeight <= content.clientHeight + 1;
@@ -636,7 +657,7 @@ async function renderReport(model, dataUris, measurementHost) {
       content = previous;
     }
     const full = node.textContent || "";
-    if (!full.length) throw new Error("An image or block cannot fit on an A4 page.");
+    if (!full.length) throw new Error(t("An image or block cannot fit on an A4 page."));
     let start = 0;
     while (start < full.length) {
       let low = start + 1, high = full.length, best = start;
@@ -647,7 +668,7 @@ async function renderReport(model, dataUris, measurementHost) {
         else high = middle - 1;
       }
       if (best === start && content.childNodes.length) { newPage(kind); continue; }
-      if (best === start) throw new Error("This block cannot fit safely on an A4 page.");
+      if (best === start) throw new Error(t("This block cannot fit safely on an A4 page."));
       if (best < full.length) {
         // Leave a little room for a clean continuation instead of splitting a word.
         const prefix = full.slice(start, best);
@@ -666,7 +687,7 @@ async function renderReport(model, dataUris, measurementHost) {
   const cover = el("header", { className: "rp-cover" });
   if (model.cover.logos.length) {
     const logos = el("div", { className: "rp-cover-logos" });
-    for (const [index, uri] of model.cover.logos.entries()) logos.append(el("img", { src: uri, alt: index ? "Client logo" : "Company logo" }));
+    for (const [index, uri] of model.cover.logos.entries()) logos.append(el("img", { src: uri, alt: index ? t("Client logo") : t("Company logo") }));
     cover.append(logos);
   }
   cover.append(el("p", { className: "rp-cover-eyebrow", textContent: "REPORT" }),
@@ -677,10 +698,10 @@ async function renderReport(model, dataUris, measurementHost) {
   }
   content.append(cover);
   await Promise.all([...cover.querySelectorAll("img")].map((img) => img.decode().catch(() => {})));
-  if (!fits()) throw new Error("The cover is too long. Shorten the report title or description.");
+  if (!fits()) throw new Error(t("The cover is too long. Shorten the report title or description."));
 
   newPage("contents");
-  content.append(el("h2", { className: "rp-toc-title", textContent: "Contents" }));
+  content.append(el("h2", { className: "rp-toc-title", textContent: t("Contents") }));
   for (const [index, title] of model.toc.entries()) {
     // An in-document link, not a URL — Chromium's print-to-PDF keeps a
     // same-document `href="#id"` as a clickable internal link in the
@@ -777,7 +798,7 @@ async function renderReport(model, dataUris, measurementHost) {
     const body = page.querySelector(".rp-page-content");
     const foot = page.querySelector(".rp-footer");
     if (body.scrollHeight > body.clientHeight + 1 || (foot && foot.getBoundingClientRect().top < body.getBoundingClientRect().bottom + 8)) {
-      throw new Error("The footer is too tall. Use a shorter footer note or a smaller logo.");
+      throw new Error(t("The footer is too tall. Use a shorter footer note or a smaller logo."));
     }
   }
   doc.remove();
@@ -912,7 +933,7 @@ function mountSurface(context, { container }) {
   // Themed Select controls mounted via `context.ui.mountSelect` — each is its
   // own Disposable, torn down alongside the rest of the surface.
   const mountedControls = [];
-  shell.append(el("p", { className: "rp-note", textContent: "Reading the workspace…" }));
+  shell.append(el("p", { className: "rp-note", textContent: t("Reading the workspace…") }));
 
   // reparent-print teardown state, set up once
   let printHost = null;
@@ -951,7 +972,7 @@ function mountSurface(context, { container }) {
     };
     const pool = (objects ?? []).map((o) => ({
       id: o.id,
-      title: String(o.title ?? "").trim() || "Untitled",
+      title: String(o.title ?? "").trim() || t("Untitled"),
       type: String(o.type ?? "note"),
       content: String(o.content ?? ""),
       parentId: o.parent_id ?? null,
@@ -969,10 +990,10 @@ function mountSurface(context, { container }) {
 
     shell.replaceChildren();
     if (pool.length === 5000) {
-      shell.append(el("p", { className: "rp-note", textContent: "Showing the first 5000 objects — narrow with a filter to reach the rest." }));
+      shell.append(el("p", { className: "rp-note", textContent: t("Showing the first 5000 objects — narrow with a filter to reach the rest.") }));
     }
     if (pool.length === 0) {
-      shell.append(el("p", { className: "rp-note", textContent: "Nothing to put in a report yet." }));
+      shell.append(el("p", { className: "rp-note", textContent: t("Nothing to put in a report yet.") }));
       return;
     }
 
@@ -1036,7 +1057,7 @@ function mountSurface(context, { container }) {
     // every other browser page, not like the app's own `nb-select` dropdowns
     // (see the Footer alignment control below for the same reasoning).
     const containerOptions = [
-      { value: "", label: "Any container" },
+      { value: "", label: t("Any container") },
       ...[...parentTitles].sort((a, b) => a[1].localeCompare(b[1])).map(([pid, title]) => ({ value: pid, label: title })),
     ];
     if (!containerOptions.some((o) => o.value === filters.container)) filters.container = ""; // drop a remembered id that no longer resolves
@@ -1044,7 +1065,7 @@ function mountSurface(context, { container }) {
     mountedControls.push(context.ui.mountSelect(containerMount, {
       value: filters.container,
       options: containerOptions,
-      ariaLabel: "Container",
+      ariaLabel: t("Container"),
       onChange: (value) => { filters.container = value; renderPool(); },
     }));
     // Tag filter: union of every object's props.tags. Hidden entirely when the
@@ -1054,26 +1075,26 @@ function mountSurface(context, { container }) {
     const tagMount = el("div", { className: "reportit-select-mount", hidden: allTags.length === 0 });
     mountedControls.push(context.ui.mountSelect(tagMount, {
       value: filters.tag,
-      options: [{ value: "", label: "Any tag" }, ...allTags.map((tag) => ({ value: tag, label: tag }))],
-      ariaLabel: "Tag",
+      options: [{ value: "", label: t("Any tag") }, ...allTags.map((tag) => ({ value: tag, label: tag }))],
+      ariaLabel: t("Tag"),
       onChange: (value) => { filters.tag = value; renderPool(); },
     }));
-    const searchInput = el("input", { className: "reportit-search", type: "search", placeholder: "Search titles…" });
+    const searchInput = el("input", { className: "reportit-search", type: "search", placeholder: t("Search titles…") });
     searchInput.value = filters.search;
     searchInput.addEventListener("input", () => { filters.search = searchInput.value.trim().toLowerCase(); renderPool(); });
-    const typeDetails = el("details", { className: "reportit-type-filter" }, [el("summary", { textContent: "Types" }), typeChips]);
+    const typeDetails = el("details", { className: "reportit-type-filter" }, [el("summary", { textContent: t("Types") }), typeChips]);
     filterBar.append(searchInput, containerMount, tagMount, typeDetails);
     const poolCount = el("span", { className: "reportit-count" });
     poolCol.append(
-      el("h3", { className: "reportit-col-head reportit-pool-head" }, [textNode("Choose content"), poolCount]),
+      el("h3", { className: "reportit-col-head reportit-pool-head" }, [textNode(t("Choose content")), poolCount]),
       filterBar,
     );
 
     const poolList = el("div", { className: "reportit-list" });
     const selectAll = el("input", { type: "checkbox" });
-    const selectAllText = el("span", { textContent: "Select all results" });
+    const selectAllText = el("span", { textContent: t("Select all results") });
     poolCol.append(el("label", { className: "reportit-select-all" }, [selectAll, selectAllText]), poolList);
-    const clearBtn = el("button", { type: "button", className: "reportit-bulk", textContent: "Clear selection" });
+    const clearBtn = el("button", { type: "button", className: "reportit-bulk", textContent: t("Clear selection") });
     poolCol.append(el("div", { className: "reportit-bulkrow" }, [clearBtn]));
 
     const matchesFilters = (o) => {
@@ -1109,8 +1130,8 @@ function mountSurface(context, { container }) {
       selectAll.disabled = rows.length === 0;
       selectAll.checked = rows.length > 0 && unpicked === 0;
       selectAll.indeterminate = unpicked > 0 && unpicked < rows.length;
-      selectAllText.textContent = `Select all results (${rows.length})`;
-      typeDetails.querySelector("summary").textContent = filters.types.size ? `Types (${filters.types.size})` : "Types · All";
+      selectAllText.textContent = t("Select all results ({count})", { count: rows.length });
+      typeDetails.querySelector("summary").textContent = filters.types.size ? `Types (${filters.types.size})` : t("Types · All");
       clearBtn.disabled = selectedIds.length === 0;
       for (const o of rows) {
         const row = el("label", { className: "reportit-poolrow" });
@@ -1125,15 +1146,15 @@ function mountSurface(context, { container }) {
         row.append(box, el("span", { className: "reportit-poolrow-title", textContent: o.title }), el("span", { className: "reportit-poolrow-type", textContent: typeLabel(o.type) }));
         poolList.append(row);
       }
-      if (!rows.length) poolList.append(el("p", { className: "rp-note", textContent: "No objects match the filters." }));
+      if (!rows.length) poolList.append(el("p", { className: "rp-note", textContent: t("No objects match the filters.") }));
       saveMemory();
     }
 
     // --- pick column
     const pickCount = el("span", { className: "reportit-count" });
-    pickCol.append(el("h3", { className: "reportit-col-head" }, [textNode("Report details"), pickCount]));
-    const titleInput = el("input", { className: "reportit-title-input", type: "text", placeholder: "Report title (required)", value: typeof mem.title === "string" ? mem.title : "" });
-    const descInput = el("textarea", { className: "reportit-desc-input", placeholder: "Short description (optional)", rows: 2 });
+    pickCol.append(el("h3", { className: "reportit-col-head" }, [textNode(t("Report details")), pickCount]));
+    const titleInput = el("input", { className: "reportit-title-input", type: "text", placeholder: t("Report title (required)"), value: typeof mem.title === "string" ? mem.title : "" });
+    const descInput = el("textarea", { className: "reportit-desc-input", placeholder: t("Short description (optional)"), rows: 2 });
     descInput.value = typeof mem.description === "string" ? mem.description : "";
     descInput.addEventListener("input", saveMemory);
     pickCol.append(titleInput, descInput);
@@ -1142,16 +1163,16 @@ function mountSurface(context, { container }) {
     // The logo is read from a local file into a data: URI here — no upload, no
     // network, nothing persisted past this app session.
     const footerFields = el("div", { className: "reportit-footer-fields" });
-    footerFields.append(el("h3", { className: "reportit-col-head", textContent: "Page footer (optional)" }));
-    const footerNoteInput = el("input", { className: "reportit-title-input", type: "text", placeholder: "Footer note, e.g. Confidential", value: typeof mem.footerNote === "string" ? mem.footerNote : "" });
+    footerFields.append(el("h3", { className: "reportit-col-head", textContent: t("Page footer (optional)") }));
+    const footerNoteInput = el("input", { className: "reportit-title-input", type: "text", placeholder: t("Footer note, e.g. Confidential"), value: typeof mem.footerNote === "string" ? mem.footerNote : "" });
     footerNoteInput.addEventListener("input", saveMemory);
     footerNoteInput.maxLength = 240;
     let footerAlignValue = mem.footerAlign === "left" ? "left" : "right";
     const footerAlignMount = el("div", { className: "reportit-select-mount" });
     mountedControls.push(context.ui.mountSelect(footerAlignMount, {
       value: footerAlignValue,
-      options: [{ value: "left", label: "Footer on the left" }, { value: "right", label: "Footer on the right" }],
-      ariaLabel: "Footer alignment",
+      options: [{ value: "left", label: t("Footer on the left") }, { value: "right", label: t("Footer on the right") }],
+      ariaLabel: t("Footer alignment"),
       onChange: (value) => { footerAlignValue = value; saveMemory(); },
     }));
     const pageNumbers = el("input", { type: "checkbox", checked: mem.pageNumbers === true });
@@ -1160,47 +1181,47 @@ function mountSurface(context, { container }) {
     // not the app's — hide it and drive the visible text ourselves so it stays
     // in the app's chosen language regardless of Windows locale.
     const logoInput = el("input", { className: "reportit-logo-input-native", type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", hidden: true });
-    const logoChoose = el("button", { type: "button", className: "reportit-bulk", textContent: "Choose footer logo" });
-    const logoStatus = el("span", { className: "reportit-logo-status", textContent: "No logo chosen" });
+    const logoChoose = el("button", { type: "button", className: "reportit-bulk", textContent: t("Choose footer logo") });
+    const logoStatus = el("span", { className: "reportit-logo-status", textContent: t("No logo chosen") });
     const logoPreview = el("img", { className: "reportit-logo-preview", alt: "", hidden: true });
-    const logoClear = el("button", { type: "button", className: "reportit-bulk", textContent: "Remove logo", hidden: true });
+    const logoClear = el("button", { type: "button", className: "reportit-bulk", textContent: t("Remove logo"), hidden: true });
     logoChoose.addEventListener("click", () => logoInput.click());
     const syncLogo = () => {
       logoPreview.hidden = !footerLogoUri;
       if (footerLogoUri) logoPreview.src = footerLogoUri;
       logoClear.hidden = !footerLogoUri;
-      logoStatus.textContent = footerLogoUri ? "Logo selected" : "No logo chosen";
+      logoStatus.textContent = footerLogoUri ? t("Logo selected") : t("No logo chosen");
     };
     logoInput.addEventListener("change", () => {
       const file = logoInput.files && logoInput.files[0];
       logoInput.value = "";
       if (!file) return;
-      if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) { context.ui.notice("Choose a PNG, JPEG, WebP or GIF image."); return; }
-      if (file.size > 512 * 1024) { context.ui.notice("Footer logo must be under 512 KB."); return; }
+      if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) { context.ui.notice(t("Choose a PNG, JPEG, WebP or GIF image.")); return; }
+      if (file.size > 512 * 1024) { context.ui.notice(t("Footer logo must be under 512 KB.")); return; }
       const reader = new FileReader();
       reader.onload = () => { if (disposed) return; footerLogoUri = String(reader.result || ""); saveMemory(); syncLogo(); };
-      reader.onerror = () => context.ui.notice("Could not read that image.");
+      reader.onerror = () => context.ui.notice(t("Could not read that image."));
       reader.readAsDataURL(file);
     });
     logoClear.addEventListener("click", () => { footerLogoUri = ""; saveMemory(); syncLogo(); });
     footerFields.append(footerNoteInput, el("div", { className: "reportit-logo-row" }, [logoInput, logoChoose, logoStatus, logoPreview, logoClear]),
-      el("div", { className: "reportit-logo-row" }, [footerAlignMount, el("label", { className: "reportit-option" }, [pageNumbers, textNode("Number pages (including cover)")]) ]));
-    const coverFields = el("details", { className: "reportit-document-options" }, [el("summary", { textContent: "Cover logos (optional)" })]);
-    for (const [index, label] of ["Company logo", "Client logo"].entries()) {
+      el("div", { className: "reportit-logo-row" }, [footerAlignMount, el("label", { className: "reportit-option" }, [pageNumbers, textNode(t("Number pages (including cover)"))]) ]));
+    const coverFields = el("details", { className: "reportit-document-options" }, [el("summary", { textContent: t("Cover logos (optional)") })]);
+    for (const [index, label] of [t("Company logo"), t("Client logo")].entries()) {
       const input = el("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", hidden: true });
       const choose = el("button", { type: "button", className: "reportit-bulk", textContent: `Choose ${label.toLowerCase()}` });
       const thumbnail = el("img", { className: "reportit-logo-preview", alt: label });
-      const remove = el("button", { type: "button", className: "reportit-bulk", textContent: "Remove", ariaLabel: `Remove ${label.toLowerCase()}` });
+      const remove = el("button", { type: "button", className: "reportit-bulk", textContent: t("Remove"), ariaLabel: `Remove ${label.toLowerCase()}` });
       const sync = () => { thumbnail.hidden = remove.hidden = !coverLogos[index]; if (coverLogos[index]) thumbnail.src = coverLogos[index]; };
       choose.addEventListener("click", () => input.click());
       remove.addEventListener("click", () => { coverLogos[index] = ""; sync(); saveMemory(); });
       input.addEventListener("change", () => {
         const file = input.files?.[0]; input.value = "";
         if (!file) return;
-        if (file.size > 512 * 1024 || !/^image\/(png|jpeg|webp|gif)$/.test(file.type)) { context.ui.notice("Choose a PNG, JPEG, WebP or GIF logo under 512 KB."); return; }
+        if (file.size > 512 * 1024 || !/^image\/(png|jpeg|webp|gif)$/.test(file.type)) { context.ui.notice(t("Choose a PNG, JPEG, WebP or GIF logo under 512 KB.")); return; }
         const reader = new FileReader();
         reader.onload = () => { if (disposed) return; coverLogos[index] = String(reader.result || ""); sync(); saveMemory(); };
-        reader.onerror = () => context.ui.notice("Could not read that image.");
+        reader.onerror = () => context.ui.notice(t("Could not read that image."));
         reader.readAsDataURL(file);
       });
       coverFields.append(el("div", { className: "reportit-logo-row" }, [input, choose, thumbnail, remove]));
@@ -1240,17 +1261,17 @@ function mountSurface(context, { container }) {
         });
         propertyChips.append(chip);
       }
-      if (!visible.length) propertyChips.append(el("p", { className: "rp-note", textContent: "None of the selected sections have a custom property." }));
+      if (!visible.length) propertyChips.append(el("p", { className: "rp-note", textContent: t("None of the selected sections have a custom property.") }));
     }
     const propertiesDetails = el("details", { className: "reportit-type-filter", hidden: propertyCatalog.length === 0 }, [
-      el("summary", { textContent: "Properties to include" }),
-      el("label", { className: "reportit-select-all" }, [showType, textNode("Show note type (Task, Project, …)")]),
-      el("label", { className: "reportit-select-all" }, [taskTable, textNode("Tasks and issues as one table (title, status, priority, due)")]),
+      el("summary", { textContent: t("Properties to include") }),
+      el("label", { className: "reportit-select-all" }, [showType, textNode(t("Show note type (Task, Project, …)"))]),
+      el("label", { className: "reportit-select-all" }, [taskTable, textNode(t("Tasks and issues as one table (title, status, priority, due)"))]),
       propertyChips,
     ]);
     const pickList = el("div", { className: "reportit-list reportit-picklist" });
-    pickCol.append(el("h3", { className: "reportit-col-head reportit-selection-head", textContent: "Sections · drag to reorder" }), pickList, propertiesDetails, coverFields, footerFields);
-    const generateBtn = el("button", { type: "button", className: "reportit-generate", textContent: "Generate report" });
+    pickCol.append(el("h3", { className: "reportit-col-head reportit-selection-head", textContent: t("Sections · drag to reorder") }), pickList, propertiesDetails, coverFields, footerFields);
+    const generateBtn = el("button", { type: "button", className: "reportit-generate", textContent: t("Generate report") });
     pickCol.append(generateBtn);
     const genNote = el("p", { className: "rp-note" });
     pickCol.append(genNote);
@@ -1309,13 +1330,13 @@ function mountSurface(context, { container }) {
         const row = el("div", { className: "reportit-pickrow" });
         row.dataset.index = String(index);
         row.dataset.id = id;
-        const upBtn = el("button", { type: "button", className: "reportit-move", textContent: "▲", title: "Move up" });
+        const upBtn = el("button", { type: "button", className: "reportit-move", textContent: "▲", title: t("Move up") });
         upBtn.disabled = index === 0;
         upBtn.addEventListener("click", () => movePick(index, index - 1));
-        const downBtn = el("button", { type: "button", className: "reportit-move", textContent: "▼", title: "Move down" });
+        const downBtn = el("button", { type: "button", className: "reportit-move", textContent: "▼", title: t("Move down") });
         downBtn.disabled = index === selectedIds.length - 1;
         downBtn.addEventListener("click", () => movePick(index, index + 1));
-        const grip = el("button", { type: "button", className: "reportit-grip", textContent: "⠿", title: "Drag to reorder" });
+        const grip = el("button", { type: "button", className: "reportit-grip", textContent: "⠿", title: t("Drag to reorder") });
         grip.addEventListener("pointerdown", (event) => {
           if (event.button !== 0) return;
           event.preventDefault();
@@ -1404,7 +1425,7 @@ function mountSurface(context, { container }) {
           window.addEventListener("pointermove", move);
           window.addEventListener("pointerup", up);
         });
-        const remove = el("button", { type: "button", className: "reportit-remove", textContent: "×", title: "Remove" });
+        const remove = el("button", { type: "button", className: "reportit-remove", textContent: "×", title: t("Remove") });
         remove.addEventListener("click", () => {
           const at = selectedIds.indexOf(id);
           if (at >= 0) selectedIds.splice(at, 1);
@@ -1414,8 +1435,8 @@ function mountSurface(context, { container }) {
         row.append(upBtn, downBtn, grip, el("span", { className: "reportit-pickrow-title", textContent: o.title }), el("span", { className: "reportit-pickrow-type", textContent: typeLabel(o.type) }), remove);
         pickList.append(row);
       });
-      if (!selectedIds.length) pickList.append(el("p", { className: "rp-note", textContent: "Choose objects on the left, or select all filtered results." }));
-      pickCount.textContent = `${selectedIds.length} sections`;
+      if (!selectedIds.length) pickList.append(el("p", { className: "rp-note", textContent: t("Choose objects on the left, or select all filtered results.") }));
+      pickCount.textContent = pluralText(t, SECTIONS, selectedIds.length, context.i18n?.locale, { count: selectedIds.length });
       renderPropertyChips();
       updateGenerateEnabled();
       saveMemory();
@@ -1444,8 +1465,8 @@ function mountSurface(context, { container }) {
 
     // --- generate
     preview = el("div", { className: "reportit-preview" });
-    const printBtn = el("button", { type: "button", className: "reportit-print", textContent: "Print / Save as PDF" });
-    const editBtn = el("button", { type: "button", className: "reportit-edit", textContent: "Edit selection" });
+    const printBtn = el("button", { type: "button", className: "reportit-print", textContent: t("Print / Save as PDF") });
+    const editBtn = el("button", { type: "button", className: "reportit-edit", textContent: t("Edit selection") });
     const previewWrap = el("div", { className: "reportit-preview-wrap", hidden: true }, [
       el("div", { className: "reportit-preview-bar" }, [printBtn, editBtn]),
       el("p", { className: "rp-note reportit-preview-note" }),
@@ -1466,11 +1487,11 @@ function mountSurface(context, { container }) {
 
     printBtn.addEventListener("click", () => {
       if (!preview.firstChild || printHost) return;
-      if (typeof window.print !== "function") { context.ui.notice("Printing is not available in this host."); return; }
+      if (typeof window.print !== "function") { context.ui.notice(t("Printing is not available in this host.")); return; }
       // Chromium's Save-as-PDF names the file after `document.title` — point it
       // at the report title for this print, restore afterwards.
       savedDocTitle = document.title;
-      document.title = titleInput.value.trim() || "Report";
+      document.title = titleInput.value.trim() || t("Report");
       // Reparent the document out of every overflow/clip ancestor so the print
       // engine can paginate it, print, and put it back on afterprint.
       printHost = el("div", { id: "rp-print-host" });
@@ -1483,7 +1504,7 @@ function mountSurface(context, { container }) {
       if (!selectedIds.length || !titleInput.value.trim() || builder.inert) return;
       generateBtn.disabled = true;
       builder.inert = true;
-      genNote.textContent = "Building the report…";
+      genNote.textContent = t("Building the report…");
       try {
       const asTable = taskTable.checked ? selectedIds.filter((id) => ["task", "issue"].includes(byId.get(id)?.type)) : [];
       const sections = selectedIds.flatMap((id) => {
@@ -1491,7 +1512,7 @@ function mountSurface(context, { container }) {
         if (asTable.includes(id)) {
           // One table in place of the first task; the others leave their own pages.
           if (id !== asTable[0]) return [];
-          return [{ title: "Tasks and issues", type: "", blocks: normalizeHeadings(renderMarkdown(taskTableMarkdown(asTable.map((taskId) => byId.get(taskId)), propertyValuesById))), properties: [] }];
+          return [{ title: t("Tasks and issues"), type: "", blocks: normalizeHeadings(renderMarkdown(taskTableMarkdown(asTable.map((taskId) => byId.get(taskId)), propertyValuesById))), properties: [] }];
         }
         const values = propertyValuesById.get(id) ?? {};
         const properties = propertyCatalog
@@ -1503,11 +1524,11 @@ function mountSurface(context, { container }) {
       const total = refs.length;
       let result = { uris: new Map(), missing: 0, budgetHit: false };
       if (total) {
-        genNote.textContent = `Loading images 0/${total}…`;
+        genNote.textContent = t("Loading images {done}/{count}…", { done: 0, count: total });
         result = await loadImages(
           context,
           refs,
-          (done, count) => { if (!disposed) genNote.textContent = `Loading images ${done}/${count}…`; },
+          (done, count) => { if (!disposed) genNote.textContent = t("Loading images {done}/{count}…", { done, count }); },
           () => !disposed,
         );
       }
@@ -1528,16 +1549,16 @@ function mountSurface(context, { container }) {
       preview.replaceChildren(documentPages);
       preview.scrollTop = 0;
 
-      const noteParts = [`${documentPages.children.length} A4 pages · Print at 100% scale, A4, with browser headers and footers off.`];
-      if (result.missing) noteParts.push(`${result.missing} of ${total} images could not be included`);
-      if (result.budgetHit) noteParts.push("the report is over the image budget");
-      if (result.missing && !result.budgetHit) noteParts.push("check “Let plugins read pasted images” in Settings → Files & links");
+      const noteParts = [pluralText(t, A4_PAGES, documentPages.children.length, context.i18n?.locale, { count: documentPages.children.length })];
+      if (result.missing) noteParts.push(t("{missing} of {total} images could not be included", { missing: result.missing, total }));
+      if (result.budgetHit) noteParts.push(t("the report is over the image budget"));
+      if (result.missing && !result.budgetHit) noteParts.push(t("check “Let plugins read pasted images” in Settings → Files & links"));
       previewWrap.querySelector(".reportit-preview-note").textContent = noteParts.join(" · ");
       previewWrap.querySelector(".reportit-preview-note").hidden = noteParts.length === 0;
 
       printBtn.hidden = typeof window.print !== "function";
       if (!printBtn.hidden) { /* keep */ } else {
-        previewWrap.querySelector(".reportit-preview-note").textContent = "Printing is not available in this host — this is the on-screen preview only.";
+        previewWrap.querySelector(".reportit-preview-note").textContent = t("Printing is not available in this host — this is the on-screen preview only.");
         previewWrap.querySelector(".reportit-preview-note").hidden = false;
       }
 
@@ -1545,7 +1566,7 @@ function mountSurface(context, { container }) {
       previewWrap.hidden = false;
       genNote.textContent = "";
       } catch (cause) {
-        if (!disposed) genNote.textContent = `Could not prepare the report: ${String(cause?.message ?? cause)}`;
+        if (!disposed) genNote.textContent = t("Could not prepare the report: {reason}", { reason: String(cause?.message ?? cause) });
       } finally {
         if (!disposed) { builder.inert = false; updateGenerateEnabled(); }
       }
@@ -1730,7 +1751,7 @@ export default {
   manifest: {
     id: "notible.reportit",
     name: "ReportIt",
-    version: "0.1.16",
+    version: "0.1.17",
     apiVersion: "1.14",
     description: "Turn chosen notes, tasks and issues into one tidy PDF report with a cover, contents and page numbers. Your notes stay as they are.",
     author: "Notible",
@@ -1738,10 +1759,11 @@ export default {
   },
 
   onload(context) {
+    if (context.i18n?.t) t = (key, values) => context.i18n.t(key, values);
     this._disposables = [];
     this._disposables.push(context.views.register({
       id: "builder",
-      title: "ReportIt",
+      title: t("ReportIt"),
       nav: true,
       navIcon: "file-text",
       mount: (host) => mountSurface(context, host),

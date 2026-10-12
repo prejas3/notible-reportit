@@ -22,9 +22,13 @@ import plugin, {
   tiptapToMarkdown,
   taskTableMarkdown,
   whiteboardToMarkdown,
+  pluralText,
+  SECTIONS,
 } from "./main.js";
 
-const source = readFileSync(new URL("./main.js", import.meta.url), "utf8");
+// I18N (Hive #28): UI strings are wrapped in t("…"); the source checks below
+// look for the English literals, so read them without the wrapper.
+const source = readFileSync(new URL("./main.js", import.meta.url), "utf8").replace(/\bt\((["'`])/g, "$1");
 
 // --- identity
 const declared = JSON.parse(readFileSync(new URL("./plugin.json", import.meta.url), "utf8"));
@@ -307,6 +311,23 @@ assert.ok(source.includes("showType.checked ? typeLabel(o.type) : \"\""), "the n
   assert.deepEqual(splitInlineImages(["> a ![](" + ref(1) + ")"]), ["> a ![](" + ref(1) + ")"]);
   // external images are untouched (never fetched anyway)
   assert.deepEqual(splitInlineImages(["a ![](https://x/y.png) b"]), ["a ![](https://x/y.png) b"]);
+}
+
+// I18N (Hive #55): one table by count. English: one / other. Polish: one / few / other.
+// A locale without the translation, or an old Core whose t returns the key, must show English.
+{
+  const strings = JSON.parse(readFileSync(new URL("./locales/pl.json", import.meta.url), "utf8")).strings;
+  const translate = (language) => (key, values) => {
+    const text = language === "pl" && strings[key] !== undefined ? strings[key] : key;
+    return values ? text.replace(/\{(\w+)\}/g, (whole, name) => (name in values ? String(values[name]) : whole)) : text;
+  };
+  const show = (text, count) => text.replace("{count}", String(count));
+  for (const count of [1, 2, 5, 22]) {
+    assert.equal(pluralText(translate("en"), SECTIONS, count, "en", { count }), show(count === 1 ? "{count} section" : "{count} sections", count), `English for ${count}`);
+    assert.equal(pluralText(translate("pl"), SECTIONS, count, "pl", { count }), show(count === 1 ? "{count} sekcja" : count === 5 ? "{count} sekcji" : "{count} sekcje", count), `Polish for ${count}`);
+  }
+  assert.equal(pluralText(translate("cs"), SECTIONS, 2, "cs", { count: 2 }), show("{count} sections", 2), "a locale with no translation shows English");
+  assert.equal(pluralText(translate("en"), SECTIONS, 2, "pl", { count: 2 }), show("{count} sections", 2), "an old Core (t returns the key) shows English");
 }
 
 console.log("Notible ReportIt self-check passed.");
