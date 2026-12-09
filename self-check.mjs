@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import plugin, {
+  activatePreviewLink,
   buildTocModel,
   diagramSourcesIn,
   collectProperties,
@@ -30,20 +31,80 @@ import plugin, {
 // look for the English literals, so read them without the wrapper.
 const source = readFileSync(new URL("./main.js", import.meta.url), "utf8").replace(/\bt\((["'`])/g, "$1");
 
+for (const paragraph of [
+  { type: "paragraph", attrs: { notibleLayout: "literal" }, content: [{ type: "text", text: "**raw**" }] },
+  { type: "paragraph", content: [{ type: "text", text: "\u200b\u200b\\*\\*raw\\*\\*" }] },
+]) {
+  const markdown = tiptapToMarkdown(JSON.stringify({ type: "doc", content: [paragraph] }));
+  assert.doesNotMatch(markdown, /\u200b/u);
+  const [block] = renderMarkdown(markdown);
+  assert.ok(block.inline.every(({ kind }) => kind === "text"));
+  assert.equal(block.inline.map(({ text }) => text).join(""), "**raw**");
+}
+
 // --- identity
 const declared = JSON.parse(readFileSync(new URL("./plugin.json", import.meta.url), "utf8"));
 assert.ok(plugin.manifest, "the entry module must export a manifest");
 for (const field of ["id", "name", "version", "apiVersion", "description", "author"]) {
   assert.equal(plugin.manifest[field], declared[field], `${field} must match plugin.json`);
 }
-assert.equal(declared.apiVersion, "1.14", "media.read is 1.14; a plugin that uses it must say so");
+assert.equal(declared.apiVersion, "1.30", "preview links use the 1.30 opener");
 assert.deepEqual([...declared.permissions].sort(), ["data.read", "media.read", "workspace.ui"]);
 assert.equal(typeof plugin.onload, "function");
 assert.equal(typeof plugin.onunload, "function");
 
-// --- parseInline: links and wikilinks reduce to visible text
+// --- parseInline: safe links keep their destinations
 assert.deepEqual(parseInline("plain"), [{ kind: "text", text: "plain" }]);
-assert.deepEqual(parseInline("see [the docs](https://x)"), [{ kind: "text", text: "see " }, { kind: "text", text: "the docs" }]);
+assert.deepEqual(parseInline("see [the docs](https://x)"), [{ kind: "text", text: "see " }, { kind: "link", text: "the docs", href: "https://x" }]);
+assert.deepEqual(parseInline("([Guide [v2]](https://example.org/a_(b)?q=1))"), [
+  { kind: "text", text: "(" },
+  { kind: "link", text: "Guide [v2]", href: "https://example.org/a_(b)?q=1" },
+  { kind: "text", text: ")" },
+]);
+assert.deepEqual(parseInline("(http://example.org/a_(b)), mailto:hello@example.org."), [
+  { kind: "text", text: "(" },
+  { kind: "link", text: "http://example.org/a_(b)", href: "http://example.org/a_(b)" },
+  { kind: "text", text: "), " },
+  { kind: "link", text: "mailto:hello@example.org", href: "mailto:hello@example.org" },
+  { kind: "text", text: "." },
+]);
+assert.deepEqual(parseInline("[unsafe](javascript:alert(1))"), [{ kind: "text", text: "unsafe" }]);
+assert.deepEqual(parseInline("[file](file:///local.txt)"), [{ kind: "text", text: "file" }]);
+assert.deepEqual(parseInline("ftp://proxy/https://example.org"), [{ kind: "text", text: "ftp://proxy/https://example.org" }]);
+const openedUrls = [];
+const scrolledTo = [];
+const linkNotices = [];
+const previewUi = {
+  openExternalUrl: async (url) => { openedUrls.push(url); },
+  notice: (message) => { linkNotices.push(message); },
+};
+async function clickPreviewLink(href, cssClass, ui = previewUi) {
+  const link = { getAttribute: () => href, classList: { contains: (name) => name === cssClass } };
+  const preview = {
+    contains: (element) => element === link,
+    querySelector: (selector) => ({ scrollIntoView: () => { scrolledTo.push(selector); } }),
+  };
+  let prevented = false;
+  await activatePreviewLink({
+    type: "click",
+    target: { closest: () => link },
+    preventDefault: () => { prevented = true; },
+  }, preview, ui);
+  assert.ok(prevented, "a preview anchor never uses browser navigation");
+}
+await clickPreviewLink("https://example.org/wiki/Test_(example)?a=1&b=2", "rp-link");
+await clickPreviewLink("mailto:hello@example.org", "rp-link");
+await clickPreviewLink("javascript:alert(1)", "rp-link");
+await clickPreviewLink("file:///local.txt", "rp-link");
+await clickPreviewLink("https://example.org/unrecognized-anchor", "");
+await clickPreviewLink("#rp-section-2", "rp-toc-entry");
+assert.deepEqual(openedUrls, ["https://example.org/wiki/Test_(example)?a=1&b=2", "mailto:hello@example.org"]);
+assert.deepEqual(scrolledTo, ["#rp-section-2"]);
+await clickPreviewLink("https://example.org", "rp-link", {
+  ...previewUi,
+  openExternalUrl: async () => { throw new Error("No default browser"); },
+});
+assert.deepEqual(linkNotices, ["Could not open the link."]);
 assert.deepEqual(parseInline('a [t](u "title") b'), [{ kind: "text", text: "a " }, { kind: "text", text: "t" }, { kind: "text", text: " b" }]);
 assert.deepEqual(parseInline("a [[Design Notes]] b"), [{ kind: "text", text: "a " }, { kind: "text", text: "Design Notes" }, { kind: "text", text: " b" }]);
 assert.deepEqual(parseInline("mid ![alt](media/x.png) line"), [{ kind: "text", text: "mid " }, { kind: "text", text: "alt" }, { kind: "text", text: " line" }], "a mid-line image reduces to its alt text");

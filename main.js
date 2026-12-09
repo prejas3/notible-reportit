@@ -52,6 +52,7 @@ const A4_PAGES = {
 // ListItem = { inline: Inline[], checked: boolean | null }
 // Inline =
 //   | { kind: "text" | "strong" | "em" | "code" | "hl", text: string }
+//   | { kind: "link", text: string, href: string }
 
 /** `media/<uuid-v4>.<ext>` with an extension we can turn into a data: URI.
  *  Deliberately NOT `svg` — it carries script, and `context.data.media.read`
@@ -73,10 +74,13 @@ export function mimeForExt(name) {
   return mime;
 }
 
-/** Split inline markdown into typed spans. Links and wikilinks are reduced to
- *  their visible text — this is a client report, not a hyperdocument. A
- *  mid-line `![alt](src)` also reduces to `alt`; a standalone image line is a
- *  block, handled in `renderMarkdown`. */
+function safeLink(href) {
+  if (!/^(?:https?:\/\/|mailto:)[^\s\\<>]+$/iu.test(href)) return false;
+  return URL.canParse(href);
+}
+
+/** Split inline Markdown into spans. Wikilinks and mid-line images retain
+ *  their visible text. Standalone images are handled by renderMarkdown. */
 export function parseInline(text) {
   const out = [];
   let rest = String(text ?? "");
@@ -92,9 +96,15 @@ export function parseInline(text) {
     return !wordChar(prev) && !wordChar(after);
   };
   const rules = [
+    [/^\\([!-/:-@\[-`{-~])/, (m) => ({ kind: "text", text: m[1] })],
     [/^!\[([^\]]*)\]\([^)]*\)/, (m) => ({ kind: "text", text: m[1] })],
     [/^\[\[([^\]]+)\]\]/, (m) => ({ kind: "text", text: m[1] })],
-    [/^\[([^\]]*)\]\([^)]*\)/, (m) => ({ kind: "text", text: m[1] })],
+    [/^\[((?:\\.|\[[^\[\]]*\]|[^\[\]\\])*)\]\(\s*(?:<([^<>\s]*)>|((?:\([^()\s]*\)|[^()\s<>])*))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/,
+      (m) => {
+        const href = m[2] ?? m[3];
+        const label = m[1].replace(/\\([!-/:-@\[-`{-~])/g, "$1");
+        return safeLink(href) ? { kind: "link", text: label || href, href } : { kind: "text", text: label };
+      }],
     [/^`([^`]+)`/, (m) => ({ kind: "code", text: m[1] })],
     [/^==([^=]+)==/, (m) => ({ kind: "hl", text: m[1] })],
     [/^(\*\*|__)(.+?)\1/, (m) => ({ kind: "strong", text: m[2] }), notIntraword],
@@ -105,7 +115,18 @@ export function parseInline(text) {
   while (rest) {
     let matched = null;
     const prev = buffer ? buffer[buffer.length - 1] : "";
+    const bare = (!prev || /[\s(["'<]/u.test(prev)) && rest.match(/^(?:https?:\/\/|mailto:)[^\s<>"'\[\]\\`]+/iu);
+    if (bare) {
+      let href = bare[0].replace(/[.,;:!?]+$/u, "");
+      let excessClosers = href.split(")").length - href.split("(").length;
+      while (href.endsWith(")") && excessClosers > 0) {
+        href = href.slice(0, -1).replace(/[.,;:!?]+$/u, "");
+        excessClosers -= 1;
+      }
+      if (safeLink(href)) matched = { node: { kind: "link", text: href, href }, length: href.length };
+    }
     for (const [re, make, guard] of rules) {
+      if (matched) break;
       const m = rest.match(re);
       if (m && (!guard || guard(m, prev, rest[m[0].length] || ""))) {
         matched = { node: make(m), length: m[0].length };
@@ -154,7 +175,12 @@ function nodeToMarkdown(node, listCtx = null, indexInList = 0) {
   const attrs = node.attrs ?? {};
   switch (node.type) {
     case "text": return inlineFromNode(node);
-    case "paragraph": return inlineChildren(node);
+    case "paragraph": {
+      const text = inlineChildren(node);
+      if (attrs.notibleLayout === "literal") return text.replace(/[!-/:-@\[-`{-~]/gu, "\\$&");
+      if (text.startsWith("\u200b\u200b")) return text.slice(2);
+      return text === "\u200b" ? "" : text;
+    }
     case "heading": return `${"#".repeat(Math.min(6, Math.max(1, Number(attrs.level) || 1)))} ${inlineChildren(node)}`;
     case "codeBlock": {
       const lang = typeof attrs.language === "string" ? attrs.language : "";
@@ -485,6 +511,10 @@ function renderInline(inline) {
   const frag = document.createDocumentFragment();
   for (const span of Array.isArray(inline) ? inline : []) {
     if (span.kind === "text") { frag.append(textNode(span.text)); continue; }
+    if (span.kind === "link") {
+      frag.append(el("a", { className: "rp-link", href: span.href, textContent: span.text, target: "_blank", rel: "noopener noreferrer" }));
+      continue;
+    }
     const tag = span.kind === "strong" ? "strong" : span.kind === "em" ? "em" : span.kind === "code" ? "code" : "mark";
     const node = document.createElement(tag);
     if (span.kind === "hl") node.className = "rp-hl";
@@ -492,6 +522,24 @@ function renderInline(inline) {
     frag.append(node);
   }
   return frag;
+}
+
+export async function activatePreviewLink(event, preview, ui) {
+  const link = event.target?.closest?.("a");
+  if (!link || !preview.contains(link)) return;
+  event.preventDefault();
+  if (event.type === "auxclick" && event.button !== 1) return;
+
+  const href = link.getAttribute("href");
+  if (link.classList.contains("rp-link") && typeof href === "string" && safeLink(href)) {
+    try {
+      await ui.openExternalUrl(href);
+    } catch {
+      ui.notice(t("Could not open the link."));
+    }
+  } else if (link.classList.contains("rp-toc-entry") && /^#rp-section-\d+$/u.test(href ?? "")) {
+    preview.querySelector(href)?.scrollIntoView({ block: "start" });
+  }
 }
 
 /**
@@ -1465,6 +1513,9 @@ function mountSurface(context, { container }) {
 
     // --- generate
     preview = el("div", { className: "reportit-preview" });
+    const activateLink = (event) => void activatePreviewLink(event, preview, context.ui);
+    preview.addEventListener("click", activateLink);
+    preview.addEventListener("auxclick", activateLink);
     const printBtn = el("button", { type: "button", className: "reportit-print", textContent: t("Print / Save as PDF") });
     const editBtn = el("button", { type: "button", className: "reportit-edit", textContent: t("Edit selection") });
     const previewWrap = el("div", { className: "reportit-preview-wrap", hidden: true }, [
@@ -1706,6 +1757,7 @@ const styles = `
 .rp-body h4 { font-size: 11.5pt; margin: 14px 0 4px; }
 .rp-body h5, .rp-body h6 { font-size: 11pt; margin: 12px 0 4px; }
 .rp-body p { margin: 0 0 10px; }
+.rp-doc .rp-link { color: #174678; text-decoration: underline; text-underline-offset: .12em; }
 .rp-body ul, .rp-body ol { margin: 0 0 10px; padding-left: 1.6em; }
 .rp-body li { margin: 3px 0; }
 .rp-body li.rp-task { list-style: none; margin-left: -1.2em; }
@@ -1751,8 +1803,8 @@ export default {
   manifest: {
     id: "notible.reportit",
     name: "ReportIt",
-    version: "0.1.17",
-    apiVersion: "1.14",
+    version: "0.1.19",
+    apiVersion: "1.30",
     description: "Turn chosen notes, tasks and issues into one tidy PDF report with a cover, contents and page numbers. Your notes stay as they are.",
     author: "Notible",
     permissions: ["data.read", "media.read", "workspace.ui"],
