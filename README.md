@@ -40,7 +40,7 @@ The plugin reformats presentation, never substance:
 - **Task checkboxes** (`- [ ]` / `- [x]`) are drawn as a small box, ticked or
   not, matching the note.
 - **Images** (`![alt](media/…)`) are embedded from the pasted-image store,
-  provided you have enabled **Settings → Files & links → "Let plugins read
+  provided you have enabled **Settings → Plugins → Access → "Let plugins read
   pasted images"**. Without it, or for an image that cannot be read, the spot
   shows `[image unavailable]`. SVG images are not embedded (they can carry
   script). External `http://` images are not fetched (the plugin has no

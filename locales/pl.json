@@ -1,5 +1,6 @@
 {
   "strings": {
+    "Turn chosen notes, tasks and issues into one tidy PDF report with a cover, contents and page numbers. Your notes stay as they are.": "Utwórz z wybranych notatek, zadań i zgłoszeń raport PDF z okładką, spisem treści i numerami stron. Treść notatek pozostanie bez zmian.",
     "| Title | Status | Priority | Due |": "| Tytuł | Status | Priorytet | Termin |",
     "(picture)": "(obraz)",
     "(linked note)": "(podlinkowana notatka)",
@@ -74,7 +75,7 @@
     "Loading images {done}/{count}…": "Wczytywanie obrazów {done}/{count}…",
     "{missing} of {total} images could not be included": "Nie udało się dołączyć obrazów: {missing} z {total}",
     "the report is over the image budget": "raport przekracza limit obrazów",
-    "check “Let plugins read pasted images” in Settings → Files & links": "sprawdź „Pozwól wtyczkom czytać wklejone obrazy” w Ustawienia → Pliki i linki",
+    "check “Let plugins read pasted images” in Settings → Plugins → Access": "sprawdź „Pozwól wtyczkom czytać wklejone obrazy” w Ustawienia → Wtyczki → Dostęp",
     "Printing is not available in this host — this is the on-screen preview only.": "Drukowanie nie jest tu dostępne — to tylko podgląd na ekranie.",
     "Could not prepare the report: {reason}": "Nie udało się przygotować raportu: {reason}",
     "ReportIt": "ReportIt",

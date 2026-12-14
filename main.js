@@ -1139,7 +1139,7 @@ function mountSurface(context, { container }) {
     );
 
     const poolList = el("div", { className: "reportit-list" });
-    const selectAll = el("input", { type: "checkbox" });
+    const selectAll = el("input", { type: "checkbox", className: "nb-check" });
     const selectAllText = el("span", { textContent: t("Select all results") });
     poolCol.append(el("label", { className: "reportit-select-all" }, [selectAll, selectAllText]), poolList);
     const clearBtn = el("button", { type: "button", className: "reportit-bulk", textContent: t("Clear selection") });
@@ -1183,7 +1183,7 @@ function mountSurface(context, { container }) {
       clearBtn.disabled = selectedIds.length === 0;
       for (const o of rows) {
         const row = el("label", { className: "reportit-poolrow" });
-        const box = el("input", { type: "checkbox" });
+        const box = el("input", { type: "checkbox", className: "nb-check" });
         box.checked = selectedIds.includes(o.id);
         box.addEventListener("change", () => {
           if (box.checked) { if (!selectedIds.includes(o.id)) selectedIds.push(o.id); }
@@ -1223,7 +1223,7 @@ function mountSurface(context, { container }) {
       ariaLabel: t("Footer alignment"),
       onChange: (value) => { footerAlignValue = value; saveMemory(); },
     }));
-    const pageNumbers = el("input", { type: "checkbox", checked: mem.pageNumbers === true });
+    const pageNumbers = el("input", { type: "checkbox", className: "nb-check", checked: mem.pageNumbers === true });
     pageNumbers.addEventListener("change", saveMemory);
     // Native file inputs render their button/status text in the OS UI language,
     // not the app's — hide it and drive the visible text ourselves so it stays
@@ -1291,9 +1291,9 @@ function mountSurface(context, { container }) {
     // relevant for THIS report. A checked key stays checked even if it
     // scrolls out of the visible set (e.g. every note carrying it gets
     // removed) — it reappears, still checked, if a matching note comes back.
-    const showType = el("input", { type: "checkbox", checked: mem.showType !== false });
+    const showType = el("input", { type: "checkbox", className: "nb-check", checked: mem.showType !== false });
     showType.addEventListener("change", saveMemory);
-    const taskTable = el("input", { type: "checkbox", checked: mem.taskTable === true });
+    const taskTable = el("input", { type: "checkbox", className: "nb-check", checked: mem.taskTable === true });
     taskTable.addEventListener("change", saveMemory);
     const propertyChips = el("div", { className: "reportit-typechips" });
     function renderPropertyChips() {
@@ -1603,7 +1603,7 @@ function mountSurface(context, { container }) {
       const noteParts = [pluralText(t, A4_PAGES, documentPages.children.length, context.i18n?.locale, { count: documentPages.children.length })];
       if (result.missing) noteParts.push(t("{missing} of {total} images could not be included", { missing: result.missing, total }));
       if (result.budgetHit) noteParts.push(t("the report is over the image budget"));
-      if (result.missing && !result.budgetHit) noteParts.push(t("check “Let plugins read pasted images” in Settings → Files & links"));
+      if (result.missing && !result.budgetHit) noteParts.push(t("check “Let plugins read pasted images” in Settings → Plugins → Access"));
       previewWrap.querySelector(".reportit-preview-note").textContent = noteParts.join(" · ");
       previewWrap.querySelector(".reportit-preview-note").hidden = noteParts.length === 0;
 
@@ -1803,7 +1803,7 @@ export default {
   manifest: {
     id: "notible.reportit",
     name: "ReportIt",
-    version: "0.1.19",
+    version: "0.1.20",
     apiVersion: "1.30",
     description: "Turn chosen notes, tasks and issues into one tidy PDF report with a cover, contents and page numbers. Your notes stay as they are.",
     author: "Notible",
@@ -1817,7 +1817,7 @@ export default {
       id: "builder",
       title: t("ReportIt"),
       nav: true,
-      navIcon: "file-text",
+      navIcon: "bar-chart",
       mount: (host) => mountSurface(context, host),
     }));
   },

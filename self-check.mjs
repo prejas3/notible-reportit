@@ -267,7 +267,7 @@ for (const banned of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.
 }
 assert.ok(source.includes("createElement") && source.includes("textContent"), "the DOM is built from elements, not markup strings");
 assert.ok(source.includes("context.views.register({") && /views\.register\(\{[\s\S]{0,160}mount:/.test(source), "the surface is a registered view with a mount");
-assert.ok(/navIcon: "file-text"/.test(source), "the nav card uses the 1.14 file-text icon");
+assert.ok(/navIcon: "bar-chart"/.test(source), "the nav card uses the bar-chart icon");
 assert.ok(source.includes("context.data.media.read"), "images come through the 1.14 media API");
 assert.ok(source.includes("@page") && source.includes("break-after: page"), "the print stylesheet sets A4 and page breaks");
 assert.ok(/@page\s*\{[^}]*margin:\s*0/.test(source), "the print page has margin:0 so Chromium adds no URL/date/page-number chrome");
