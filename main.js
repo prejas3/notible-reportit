@@ -435,6 +435,7 @@ export function mediaRefsIn(blocks) {
     for (const block of list) {
       if (block.kind === "image" && MEDIA_REF.test(block.src)) seen.add(block.src);
       else if (block.kind === "quote") walk(block.blocks);
+      else if (block.kind === "fields") for (const row of block.rows) walk(row.blocks);
     }
   };
   walk(Array.isArray(blocks) ? blocks : []);
@@ -448,6 +449,7 @@ export function diagramSourcesIn(blocks) {
     for (const block of list) {
       if (block.kind === "code" && block.lang === "mermaid" && block.text.trim()) seen.add(block.text);
       else if (block.kind === "quote") walk(block.blocks);
+      else if (block.kind === "fields") for (const row of block.rows) walk(row.blocks);
     }
   };
   walk(Array.isArray(blocks) ? blocks : []);
@@ -462,7 +464,7 @@ export function buildTocModel(sectionTitles) {
 
 /** The whole report as a plain object the DOM layer renders. Not a string,
  *  not DOM — serialisable, so the node test can assert on it. */
-export function reportModel({ title, description, dateText, sections, footer, coverLogos }) {
+export function reportModel({ title, description, dateText, sections, footer, coverLogos, continuous }) {
   const list = Array.isArray(sections) ? sections : [];
   const normalized = list.map((s) => ({
     title: String(s.title ?? "").trim() || t("Untitled"),
@@ -474,6 +476,7 @@ export function reportModel({ title, description, dateText, sections, footer, co
   }));
   const f = footer && typeof footer === "object" ? footer : {};
   return {
+    ...(continuous === true ? { continuous: true } : {}),
     cover: {
       title: String(title ?? "").trim() || t("Report"),
       dateText: String(dateText ?? ""),
@@ -537,7 +540,7 @@ export async function activatePreviewLink(event, preview, ui) {
     } catch {
       ui.notice(t("Could not open the link."));
     }
-  } else if (link.classList.contains("rp-toc-entry") && /^#rp-section-\d+$/u.test(href ?? "")) {
+  } else if ((link.classList.contains("rp-toc-entry") || link.classList.contains("rp-reference")) && /^#rp-section-\d+$/u.test(href ?? "")) {
     preview.querySelector(href)?.scrollIntoView({ block: "start" });
   }
 }
@@ -593,6 +596,19 @@ function renderBlocks(blocks, dataUris) {
       const bq = document.createElement("blockquote");
       bq.append(renderBlocks(block.blocks, dataUris));
       frag.append(bq);
+    } else if (block.kind === "reference") {
+      frag.append(el("a", { className: "rp-reference", href: "#rp-section-" + block.target, textContent: t("see") + " " + block.label }));
+    } else if (block.kind === "fields") {
+      const body = el("tbody");
+      for (const row of block.rows) {
+        const parts = [...renderBlocks(row.blocks, dataUris).children];
+        for (const [i, part] of parts.entries()) {
+          const label = el("td", { textContent: i ? "" : row.label });
+          label.style.width = block.width + "%";
+          body.append(el("tr", {}, [label, el("td", {}, [part])]));
+        }
+      }
+      frag.append(el("table", { className: "rp-table rp-fields" }, [el("thead"), body]));
     } else if (block.kind === "table") {
       const row = (cells, tag) => el("tr", {}, cells.map((inline, c) => {
         const cell = el(tag, {}, [renderInline(inline)]);
@@ -684,18 +700,63 @@ async function renderReport(model, dataUris, measurementHost) {
   };
   const piece = (node, start, end) => {
     const range = document.createRange();
-    range.setStart(...textPoint(node, start));
+    // Anchor at the root so a fragment within a single link, mark or
+    // list item retains its enclosing element.
+    range.setStart(node, 0);
     range.setEnd(...textPoint(node, end));
     const clone = node.cloneNode(false);
     clone.append(range.cloneContents());
+    if (start) {
+      range.setStart(clone, 0);
+      range.setEnd(...textPoint(clone, start));
+      range.deleteContents();
+    }
     return clone;
+  };
+  const splitEnd = (text, start, end) => {
+    if (end === text.length || end <= start) return end;
+    const prefix = text.slice(start, end);
+    const boundary = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\n"));
+    if (boundary > prefix.length * .65) return start + boundary + 1;
+    return /[\uD800-\uDBFF]/.test(text[end - 1]) ? end - 1 : end;
+  };
+  // After a failed placement, keep the heading chain with the next block.
+  // A block taller than a sheet must split anyway, so use the remaining
+  // space if there is room for a useful first fragment (at least 18 mm).
+  const keepHeadings = (splittable) => {
+    const headings = [];
+    let last = content.lastElementChild;
+    while (last?.matches(".rp-section-head,h1,h2,h3,h4,h5,h6")) {
+      headings.unshift(last);
+      last = last.previousElementSibling;
+    }
+    if (last && headings.length) {
+      if (splittable) {
+        content.append(splittable);
+        const block = splittable.getBoundingClientRect();
+        const body = content.getBoundingClientRect();
+        // A repeated table header consumes space before the first cell.
+        const start = splittable.tBodies?.[0]?.getBoundingClientRect().top ?? block.top;
+        splittable.remove();
+        if (block.height > body.height && body.bottom - start >= 18 * 96 / 25.4) return true;
+      }
+      newPage("case").append(...headings);
+    }
+    return headings.length > 0;
   };
   // Split only oversized text blocks, preserving inline marks with DOM ranges.
   // Whole ordinary paragraphs move to the next sheet; long paragraphs/code can
   // continue across sheets without a clipping boundary or a fixed footer overlap.
   const flow = (node, kind = "case") => {
     if (place(node)) return;
-    if (content.childNodes.length) {
+    if (kind === "case" && keepHeadings(node.textContent ? node : null)) {
+      if (place(node)) return;
+      // Even a fresh page cannot hold both. Split text below the heading.
+      if (!node.textContent) {
+        newPage(kind);
+        if (place(node)) return;
+      }
+    } else if (content.childNodes.length) {
       const previous = content;
       newPage(kind);
       if (place(node)) return;
@@ -715,116 +776,154 @@ async function renderReport(model, dataUris, measurementHost) {
         if (place(test)) { test.remove(); best = middle; low = middle + 1; }
         else high = middle - 1;
       }
+      best = splitEnd(full, start, best);
       if (best === start && content.childNodes.length) { newPage(kind); continue; }
       if (best === start) throw new Error(t("This block cannot fit safely on an A4 page."));
-      if (best < full.length) {
-        // Leave a little room for a clean continuation instead of splitting a word.
-        const prefix = full.slice(start, best);
-        const boundary = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\n"));
-        if (boundary > prefix.length * .65) best = start + boundary + 1;
-        if (best > start && /[\uD800-\uDBFF]/.test(full[best - 1])) best -= 1;
-      }
-      content.append(piece(node, start, best));
+      const part = piece(node, start, best);
+      if (start && part.matches("ol,ul")) part.classList.add("rp-continued");
+      content.append(part);
       start = best;
       if (start < full.length) newPage(kind);
     }
   };
   try {
   await document.fonts.ready;
-  newPage("cover");
-  const cover = el("header", { className: "rp-cover" });
-  if (model.cover.logos.length) {
-    const logos = el("div", { className: "rp-cover-logos" });
-    for (const [index, uri] of model.cover.logos.entries()) logos.append(el("img", { src: uri, alt: index ? t("Client logo") : t("Company logo") }));
-    cover.append(logos);
-  }
-  cover.append(el("p", { className: "rp-cover-eyebrow", textContent: "REPORT" }),
-    el("h1", { className: "rp-title", textContent: model.cover.title }),
-    el("p", { className: "rp-date", textContent: model.cover.dateText }));
-  if (model.cover.description) {
-    cover.append(el("p", { className: "rp-desc", textContent: model.cover.description }));
-  }
-  content.append(cover);
-  await Promise.all([...cover.querySelectorAll("img")].map((img) => img.decode().catch(() => {})));
-  if (!fits()) throw new Error(t("The cover is too long. Shorten the report title or description."));
-
-  newPage("contents");
-  content.append(el("h2", { className: "rp-toc-title", textContent: t("Contents") }));
-  for (const [index, title] of model.toc.entries()) {
-    // An in-document link, not a URL — Chromium's print-to-PDF keeps a
-    // same-document `href="#id"` as a clickable internal link in the
-    // resulting PDF when the target element carries a matching `id`
-    // (set on each section's heading below), so this costs nothing extra
-    // at print time.
-    const row = el("a", { className: "rp-toc-entry", href: `#rp-section-${index}` }, [
-      el("span", { className: "rp-toc-number", textContent: String(index + 1).padStart(2, "0") }),
-      el("span", { textContent: title }),
-    ]);
-    const before = pages.length;
-    flow(row, "contents");
-    if (pages.length > before) content.dataset.continued = "contents";
-  }
-
-  for (const [index, section] of model.sections.entries()) {
-    // Every case starts at the same safe top margin on a fresh sheet, including
-    // the first one after a potentially multi-page table of contents.
-    newPage("case");
-    const heading = el("header", { className: "rp-section-head", id: `rp-section-${index}` }, [
-      el("h2", { className: "rp-section-title", textContent: section.title }),
-    ]);
-    if (section.type) heading.append(el("p", { className: "rp-section-type", textContent: section.type }));
-    if (section.properties.length) {
-      const propsList = el("dl", { className: "rp-section-props" });
-      for (const p of section.properties) {
-        propsList.append(el("dt", { textContent: p.label }), el("dd", { textContent: p.value }));
+  for (const part of model.parts ?? ["cover", "contents", "body"]) {
+    if (part === "cover") {
+      newPage("cover");
+      const cover = el("header", { className: "rp-cover" });
+      if (model.cover.logos.length) {
+        const logos = el("div", { className: "rp-cover-logos" });
+        for (const [index, uri] of model.cover.logos.entries()) logos.append(el("img", { src: uri, alt: index ? t("Client logo") : t("Company logo") }));
+        cover.append(logos);
       }
-      heading.append(propsList);
-    }
-    flow(heading);
-    const blocks = [...renderBlocks(section.blocks, dataUris).childNodes];
-    const flowBlock = (block) => {
-      if (block.tagName === "BLOCKQUOTE") {
-        for (const child of [...block.children]) {
-          const quote = block.cloneNode(false); quote.append(child); flow(quote);
-        }
-      } else if (block.tagName === "OL" || block.tagName === "UL") {
-        for (const [itemIndex, item] of [...block.children].entries()) {
-          const list = block.cloneNode(false);
-          if (block.tagName === "OL") list.start = (block.start || 1) + itemIndex;
-          list.append(item); flow(list);
-        }
-      } else if (block.classList?.contains("rp-diagram")) {
-        // A picture, not text: never split; CSS caps its height to one sheet.
-        if (!place(block)) { newPage("case"); content.append(block); }
-      } else if (block.tagName === "TABLE" && block.tBodies[0]?.rows.length) {
-        // Row by row; a table that runs onto the next sheet repeats its header there.
-        const fresh = () => el("table", { className: block.className }, [block.tHead.cloneNode(true), document.createElement("tbody")]);
-        let table = null;
-        for (const row of [...block.tBodies[0].rows]) {
-          if (table) { table.tBodies[0].append(row); if (fits()) continue; row.remove(); }
-          table = fresh();
-          table.tBodies[0].append(row);
-          // ponytail: a single row taller than a sheet is not split; it overflows that sheet.
-          if (!place(table)) { newPage("case"); content.append(table); }
-        }
-      } else flow(block);
-    };
-    for (const [index, block] of blocks.entries()) {
-      if (block.tagName === "IMG") await block.decode().catch(() => {});
-      // Keep subsection headings with a useful first line of the following block.
-      if (/^H[1-6]$/.test(block.tagName) && blocks[index + 1]) {
-        const probe = blocks[index + 1].cloneNode(true);
-        probe.style.maxHeight = "18mm";
-        probe.style.overflow = "hidden";
-        content.append(block, probe);
-        const together = fits();
-        block.remove(); probe.remove();
-        if (!together && content.childNodes.length) newPage("case");
+      cover.append(el("p", { className: "rp-cover-eyebrow", textContent: model.parts ? t("Report").toLocaleUpperCase() : "REPORT" }),
+        el("h1", { className: "rp-title", textContent: model.cover.title }),
+        el("p", { className: "rp-date", textContent: model.cover.dateText }));
+      if (model.cover.description) {
+        cover.append(el("p", { className: "rp-desc", textContent: model.cover.description }));
       }
-      flowBlock(block);
+      content.append(cover);
+      await Promise.all([...cover.querySelectorAll("img")].map((img) => img.decode().catch(() => {})));
+      if (!fits()) throw new Error(t("The cover is too long. Shorten the report title or description."));
+
+    } else if (part === "contents") {
+      newPage("contents");
+      content.append(el("h2", { className: "rp-toc-title", textContent: t("Contents") }));
+      for (const [position, title] of model.toc.entries()) {
+        const index = model.targets?.[position] ?? position;
+        // An in-document link, not a URL — Chromium's print-to-PDF keeps a
+        // same-document `href="#id"` as a clickable internal link in the
+        // resulting PDF when the target element carries a matching `id`
+        // (set on each section's heading below), so this costs nothing extra
+        // at print time.
+        const row = el("a", { className: "rp-toc-entry", href: `#rp-section-${index}` }, [
+          el("span", { className: "rp-toc-number", textContent: model.parts ? "" : String(index + 1).padStart(2, "0") }),
+          el("span", { textContent: title }),
+        ]);
+        if (model.parts) {
+          row.firstChild.remove();
+          row.append(el("span", { className: "rp-toc-page" }));
+        }
+        const before = pages.length;
+        flow(row, "contents");
+        if (pages.length > before) content.dataset.continued = "contents";
+      }
+
+    } else {
+      for (const [index, section] of part === "history" ? [[model.sections.length, model.history]] : model.sections.entries()) {
+        if (part === "history" || index === 0 || !model.continuous) newPage("case");
+        const heading = el("header", { className: "rp-section-head", id: `rp-section-${index}` }, [
+          el("h2", { className: "rp-section-title", textContent: section.title }),
+        ]);
+        if (section.type) heading.append(el("p", { className: "rp-section-type", textContent: section.type }));
+        if (section.properties.length) {
+          const propsList = el("dl", { className: "rp-section-props" });
+          for (const p of section.properties) {
+            propsList.append(el("dt", { textContent: p.label }), el("dd", { textContent: p.value }));
+          }
+          heading.append(propsList);
+        }
+        const blocks = [...renderBlocks(section.blocks, dataUris).childNodes];
+        flow(heading);
+        const flowBlock = (block) => {
+          if (block.tagName === "BLOCKQUOTE") {
+            for (const child of [...block.children]) {
+              const quote = block.cloneNode(false); quote.append(child); flow(quote);
+            }
+          } else if (block.tagName === "OL" || block.tagName === "UL") {
+            for (const [itemIndex, item] of [...block.children].entries()) {
+              const list = block.cloneNode(false);
+              if (block.tagName === "OL") list.start = (block.start || 1) + itemIndex;
+              list.append(item); flow(list);
+            }
+          } else if (block.classList?.contains("rp-diagram")) {
+            // A picture, not text: never split; CSS caps its height to one sheet.
+            if (!place(block)) {
+              keepHeadings();
+              if (!place(block)) newPage("case").append(block);
+            }
+          } else if (block.tagName === "TABLE" && block.tBodies[0]?.rows.length) {
+            // Row by row; a table that runs onto the next sheet repeats its header there.
+            const fresh = () => el("table", { className: block.className }, [block.tHead.cloneNode(true), document.createElement("tbody")]);
+            let table = null;
+            for (const row of [...block.tBodies[0].rows]) {
+              if (table) { table.tBodies[0].append(row); if (fits()) continue; row.remove(); }
+              table = fresh();
+              table.tBodies[0].append(row);
+              if (place(table)) continue;
+              if (!keepHeadings(table) && content.childNodes.length) newPage("case");
+              if (place(table)) continue;
+              // Too tall alongside its heading or on an empty sheet. Measure each cell with the
+              // repeated header and all previously fitted cells in place.
+              const cells = [...row.cells];
+              const offsets = cells.map(() => 0);
+              do {
+                table = fresh();
+                const fragment = row.cloneNode(false);
+                fragment.append(...cells.map(cell => cell.cloneNode(false)));
+                table.tBodies[0].append(fragment);
+                content.append(table);
+                let advanced = false;
+                for (const [i, cell] of cells.entries()) {
+                  const start = offsets[i];
+                  const text = cell.textContent;
+                  if (start === text.length) continue;
+                  let low = start + 1, high = text.length, best = start;
+                  while (low <= high) {
+                    const end = Math.floor((low + high) / 2);
+                    fragment.cells[i].replaceWith(piece(cell, start, end));
+                    if (fits()) { best = end; low = end + 1; }
+                    else high = end - 1;
+                  }
+                  best = splitEnd(text, start, best);
+                  fragment.cells[i].replaceWith(best > start ? piece(cell, start, best) : cell.cloneNode(false));
+                  offsets[i] = best;
+                  if (best > start) advanced = true;
+                }
+                if (!advanced || !fits()) throw new Error(t("This block cannot fit safely on an A4 page."));
+                if (cells.every((cell, i) => offsets[i] === cell.textContent.length)) break;
+                newPage("case");
+              } while (true);
+            }
+          } else flow(block);
+        };
+        for (const block of blocks) {
+          if (block.tagName === "IMG") await block.decode().catch(() => {});
+          if (block.classList?.contains("rp-fields")) await Promise.all([...block.querySelectorAll("img")].map(img => img.decode().catch(() => {})));
+          flowBlock(block);
+        }
+      }
+
     }
   }
-
+  if (model.parts) {
+    const positions = new Map(pages.map((page, i) => [page, i + 1]));
+    for (const row of doc.querySelectorAll(".rp-toc-entry")) {
+      const target = doc.querySelector(row.getAttribute("href"));
+      row.lastChild.textContent = positions.get(target.closest(".rp-page"));
+    }
+  }
   const footer = model.footer ?? { note: "", logoUri: "" };
   for (const [index, page] of pages.entries()) {
     if (!footer.note && !footer.logoUri && !footer.pageNumbers) continue;
@@ -1042,7 +1141,6 @@ function mountSurface(context, { container }) {
     }
     if (pool.length === 0) {
       shell.append(el("p", { className: "rp-note", textContent: t("Nothing to put in a report yet.") }));
-      return;
     }
 
     // --- state (restored from this session's last builder, if any; ids that
@@ -1067,6 +1165,7 @@ function mountSurface(context, { container }) {
         footerNote: footerNoteInput.value,
         footerLogoUri,
         coverLogos: [...coverLogos],
+        pageFlow,
         footerAlign: footerAlignValue,
         pageNumbers: pageNumbers.checked,
         types: [...filters.types],
@@ -1215,6 +1314,17 @@ function mountSurface(context, { container }) {
     const footerNoteInput = el("input", { className: "reportit-title-input", type: "text", placeholder: t("Footer note, e.g. Confidential"), value: typeof mem.footerNote === "string" ? mem.footerNote : "" });
     footerNoteInput.addEventListener("input", saveMemory);
     footerNoteInput.maxLength = 240;
+    let pageFlow = mem.pageFlow === "continuous" ? "continuous" : "separate";
+    const flowMount = el("div", { className: "reportit-select-mount" });
+    mountedControls.push(context.ui.mountSelect(flowMount, {
+      value: pageFlow,
+      options: [
+        { value: "separate", label: t("Each note on a new page") },
+        { value: "continuous", label: t("Continuous flow") },
+      ],
+      ariaLabel: t("Page flow"),
+      onChange: (value) => { pageFlow = value; saveMemory(); },
+    }));
     let footerAlignValue = mem.footerAlign === "left" ? "left" : "right";
     const footerAlignMount = el("div", { className: "reportit-select-mount" });
     mountedControls.push(context.ui.mountSelect(footerAlignMount, {
@@ -1257,9 +1367,9 @@ function mountSurface(context, { container }) {
     const coverFields = el("details", { className: "reportit-document-options" }, [el("summary", { textContent: t("Cover logos (optional)") })]);
     for (const [index, label] of [t("Company logo"), t("Client logo")].entries()) {
       const input = el("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", hidden: true });
-      const choose = el("button", { type: "button", className: "reportit-bulk", textContent: `Choose ${label.toLowerCase()}` });
+      const choose = el("button", { type: "button", className: "reportit-bulk", textContent: t("Choose {label}", { label }) });
       const thumbnail = el("img", { className: "reportit-logo-preview", alt: label });
-      const remove = el("button", { type: "button", className: "reportit-bulk", textContent: t("Remove"), ariaLabel: `Remove ${label.toLowerCase()}` });
+      const remove = el("button", { type: "button", className: "reportit-bulk", textContent: t("Remove"), ariaLabel: t("Remove {label}", { label }) });
       const sync = () => { thumbnail.hidden = remove.hidden = !coverLogos[index]; if (coverLogos[index]) thumbnail.src = coverLogos[index]; };
       choose.addEventListener("click", () => input.click());
       remove.addEventListener("click", () => { coverLogos[index] = ""; sync(); saveMemory(); });
@@ -1318,7 +1428,7 @@ function mountSurface(context, { container }) {
       propertyChips,
     ]);
     const pickList = el("div", { className: "reportit-list reportit-picklist" });
-    pickCol.append(el("h3", { className: "reportit-col-head reportit-selection-head", textContent: t("Sections · drag to reorder") }), pickList, propertiesDetails, coverFields, footerFields);
+    pickCol.append(el("h3", { className: "reportit-col-head reportit-selection-head", textContent: t("Sections · drag to reorder") }), pickList, flowMount, propertiesDetails, coverFields, footerFields);
     const generateBtn = el("button", { type: "button", className: "reportit-generate", textContent: t("Generate report") });
     pickCol.append(generateBtn);
     const genNote = el("p", { className: "rp-note" });
@@ -1525,7 +1635,33 @@ function mountSurface(context, { container }) {
     ]);
     shell.append(previewWrap);
 
-    const exitPreview = () => { previewWrap.hidden = true; builder.hidden = false; };
+    const documents = documentPanel(context, pool);
+    mountedControls.push(documents.settings);
+    const quick = el("button", { type: "button", className: "reportit-chip", textContent: t("Quick report") });
+    const mode = el("button", { type: "button", className: "reportit-chip", textContent: t("Document") });
+    const tabs = el("div", { className: "reportit-bulkrow" }, [quick, mode]);
+    builder.before(tabs, documents.panel);
+    let documentMode = false, printTitle;
+    const switchMode = active => {
+      documentMode = active;
+      quick.dataset.on = active ? "no" : "yes";
+      mode.dataset.on = active ? "yes" : "no";
+      quick.setAttribute("aria-pressed", String(!active));
+      mode.setAttribute("aria-pressed", String(active));
+      documents.panel.hidden = !active;
+      builder.hidden = active;
+      if (active) { documents.showList(); documents.generate.before(coverFields); }
+      else footerFields.before(coverFields);
+    };
+    quick.onclick = () => switchMode(false);
+    mode.onclick = () => switchMode(true);
+    switchMode(false);
+    const exitPreview = () => {
+      previewWrap.hidden = true;
+      tabs.hidden = false;
+      switchMode(documentMode);
+      documents.generate.before(documents.diagnostics);
+    };
     editBtn.addEventListener("click", exitPreview);
     // Core's global Back button unwinds *section* history, which never
     // changes while inside this view — without this guard, Back on the
@@ -1542,7 +1678,7 @@ function mountSurface(context, { container }) {
       // Chromium's Save-as-PDF names the file after `document.title` — point it
       // at the report title for this print, restore afterwards.
       savedDocTitle = document.title;
-      document.title = titleInput.value.trim() || t("Report");
+      document.title = printTitle || t("Report");
       // Reparent the document out of every overflow/clip ancestor so the print
       // engine can paginate it, print, and put it back on afterprint.
       printHost = el("div", { id: "rp-print-host" });
@@ -1551,14 +1687,23 @@ function mountSurface(context, { container }) {
       requestAnimationFrame(() => { window.print(); });
     });
 
-    generateBtn.addEventListener("click", async () => {
-      if (!selectedIds.length || !titleInput.value.trim() || builder.inert) return;
+    const buildPreview = async () => {
+      if (builder.inert || (!documentMode && (!selectedIds.length || !titleInput.value.trim()))) return;
+      documents.panel.inert = tabs.inert = true;
+      const status = documentMode ? documents.status : genNote;
       generateBtn.disabled = true;
       builder.inert = true;
-      genNote.textContent = t("Building the report…");
+      status.textContent = t("Building the report…");
       try {
+      let documentResult;
+      if (documentMode) {
+        const fresh = await context.data.objects.query({ limit: 5000 });
+        if (disposed) return;
+        documentResult = documents.build(fresh, coverLogos);
+        if (!documentResult?.model) { status.textContent = ""; return; }
+      }
       const asTable = taskTable.checked ? selectedIds.filter((id) => ["task", "issue"].includes(byId.get(id)?.type)) : [];
-      const sections = selectedIds.flatMap((id) => {
+      const sections = documentResult?.model.sections ?? selectedIds.flatMap((id) => {
         const o = byId.get(id);
         if (asTable.includes(id)) {
           // One table in place of the first task; the others leave their own pages.
@@ -1575,11 +1720,11 @@ function mountSurface(context, { container }) {
       const total = refs.length;
       let result = { uris: new Map(), missing: 0, budgetHit: false };
       if (total) {
-        genNote.textContent = t("Loading images {done}/{count}…", { done: 0, count: total });
+        status.textContent = t("Loading images {done}/{count}…", { done: 0, count: total });
         result = await loadImages(
           context,
           refs,
-          (done, count) => { if (!disposed) genNote.textContent = t("Loading images {done}/{count}…", { done, count }); },
+          (done, count) => { if (!disposed) status.textContent = t("Loading images {done}/{count}…", { done, count }); },
           () => !disposed,
         );
       }
@@ -1587,7 +1732,8 @@ function mountSurface(context, { container }) {
       await drawDiagrams(context, sections, result.uris);
       if (disposed) return;
 
-      const model = reportModel({
+      const model = documentResult?.model ?? reportModel({
+        continuous: pageFlow === "continuous",
         title: titleInput.value,
         description: descInput.value,
         dateText: formatDate(new Date()),
@@ -1613,15 +1759,19 @@ function mountSurface(context, { container }) {
         previewWrap.querySelector(".reportit-preview-note").hidden = false;
       }
 
-      builder.hidden = true;
+      printTitle = model.cover.title;
+      if (documentMode) preview.before(documents.diagnostics);
+      tabs.hidden = documents.panel.hidden = builder.hidden = true;
       previewWrap.hidden = false;
-      genNote.textContent = "";
+      status.textContent = "";
       } catch (cause) {
-        if (!disposed) genNote.textContent = t("Could not prepare the report: {reason}", { reason: String(cause?.message ?? cause) });
+        if (!disposed) status.textContent = t("Could not prepare the report: {reason}", { reason: String(cause?.message ?? cause) });
       } finally {
-        if (!disposed) { builder.inert = false; updateGenerateEnabled(); }
+        if (!disposed) { builder.inert = tabs.inert = documents.panel.inert = false; updateGenerateEnabled(); }
       }
-    });
+    };
+    generateBtn.addEventListener("click", buildPreview);
+    documents.generate.addEventListener("click", buildPreview);
 
     renderPool();
     renderPicks();
@@ -1649,6 +1799,27 @@ const styles = `
 .reportit { color: var(--notible-text); font-size: 13px; }
 .reportit [hidden] { display: none !important; }
 .reportit-measure { position: fixed; left: -10000px; top: 0; visibility: hidden; width: 210mm; pointer-events: none; }
+.reportit-builder .reportit-bulkrow { flex-wrap: wrap; }
+.reportit-settings { grid-column: 1 / -1; min-width: 0; border-top: 1px solid var(--notible-border); padding-top: 14px; }
+.reportit-settings summary { cursor: pointer; font-weight: 600; }
+.reportit-settings .reportit-col { gap: 12px; }
+.reportit-settings-body { margin-top: 14px; }
+.reportit-settings-card { padding: 14px; border: 1px solid var(--notible-border); border-radius: 9px; }
+.reportit-settings-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(158px,100%),1fr)); gap: 10px; align-items: start; }
+.reportit-field-row { padding-top: 12px; border-top: 1px solid var(--notible-border); }
+.reportit-setting { display: flex; flex-direction: column; min-width: 0; gap: 5px; font-size: 12px; }
+.reportit-setting > span { color: var(--notible-muted); }
+.reportit-setting-error { margin: 0; font-size: 12px; color: var(--notible-danger, var(--notible-text)); overflow-wrap: anywhere; }
+.reportit-setting-error:empty { display: none; }
+.reportit-settings pre { margin: 0; padding: 10px; background: var(--notible-surface); border: 1px solid var(--notible-border); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.reportit-settings .reportit-bulkrow { align-items: center; }
+.reportit-settings button { overflow-wrap: anywhere; }
+.reportit-settings button:disabled { opacity: .5; cursor: default; }
+.reportit-doc-list { display: grid; gap: 6px; max-height: 36vh; overflow: auto; }
+.reportit-doc-list button { text-align: left; overflow-wrap: anywhere; padding: 9px 12px; }
+.reportit-doc-help pre { user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--notible-surface); padding: 12px; border-radius: 7px; }
+.reportit-diagnostics { max-height: 22vh; overflow: auto; }
+.reportit-diagnostics button { text-align: left; }
 .reportit-shell { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .rp-note { margin: 0; color: var(--notible-muted); font-size: 12px; line-height: 1.5; }
 
@@ -1743,6 +1914,7 @@ const styles = `
 .rp-desc { margin: 0; max-width: 60ch; color: #333; }
 .rp-doc .rp-toc-title { font-size: 22pt; margin: 0 0 10mm; }
 .rp-doc .rp-toc-entry { display: flex; align-items: baseline; gap: 4mm; font-size: 11pt; line-height: 1.65; margin: 0 0 4mm; color: inherit; text-decoration: none; }
+.rp-doc .rp-toc-page { margin-left: auto; flex: 0 0 4em; text-align: right; }
 .rp-doc .rp-toc-number { min-width: 7mm; flex: none; color: #777; font: 9pt system-ui, sans-serif; font-variant-numeric: tabular-nums; }
 .rp-section { margin: 0; }
 .rp-doc .rp-section-title { font-size: 18pt; font-weight: 650; margin: 0 0 3mm; white-space: normal; overflow: visible; text-overflow: clip; height: auto; max-height: none; overflow-wrap: anywhere; }
@@ -1760,6 +1932,8 @@ const styles = `
 .rp-doc .rp-link { color: #174678; text-decoration: underline; text-underline-offset: .12em; }
 .rp-body ul, .rp-body ol { margin: 0 0 10px; padding-left: 1.6em; }
 .rp-body li { margin: 3px 0; }
+.rp-body .rp-continued > li { list-style: none; }
+.rp-body .rp-continued > li > .rp-check { display: none; }
 .rp-body li.rp-task { list-style: none; margin-left: -1.2em; }
 .rp-check { display: inline-block; width: 10px; height: 10px; margin-right: 7px; border: 1px solid #555; border-radius: 2px; vertical-align: middle; }
 .rp-check[data-on="yes"] { background: #555; }
@@ -1767,6 +1941,9 @@ const styles = `
 .rp-body pre { background: #f5f5f5; border: 1px solid #e2e2e2; border-radius: 4px; padding: 10px 12px; font: 9pt/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 12px; }
 .rp-body blockquote { margin: 0 0 12px; padding-left: 12px; border-left: 3px solid #ccc; color: #444; }
 .rp-hl { background: #fff2a8; padding: 0 2px; }
+.rp-fields { table-layout: fixed; }
+.rp-fields td:first-child { font-weight: 600; }
+.rp-fields td > :last-child { margin-bottom: 0; }
 .rp-table { width: 100%; border-collapse: collapse; margin: 0 0 12px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 9.5pt; }
 .rp-table th, .rp-table td { padding: 5px 8px; text-align: left; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid #e2e2e2; }
 .rp-table th { font-weight: 600; border-bottom: 1.5px solid #999; }
@@ -1803,7 +1980,7 @@ export default {
   manifest: {
     id: "notible.reportit",
     name: "ReportIt",
-    version: "0.1.20",
+    version: "0.3.2",
     apiVersion: "1.30",
     description: "Turn chosen notes, tasks and issues into one tidy PDF report with a cover, contents and page numbers. Your notes stay as they are.",
     author: "Notible",
@@ -1827,3 +2004,921 @@ export default {
     this._disposables = [];
   },
 };
+
+// The ordinary report flattens nested list items. Preserve their indentation
+// for the document outline, including imported editor list nodes.
+function documentMarkdown(content) {
+  const raw = String(content ?? "");
+  if (!raw.includes('"listItem"')) return tiptapToMarkdown(raw);
+  let doc;
+  try { doc = JSON.parse(raw); } catch { return raw; }
+  if (doc?.type !== "doc" || !Array.isArray(doc.content)) return tiptapToMarkdown(raw);
+  const outline = (block, indent = "") => {
+    if (!["bulletList", "orderedList"].includes(block.type)) return nodeToMarkdown(block);
+    return (block.content ?? []).map(item => {
+      const [first, ...rest] = item.content ?? [];
+      return [indent + "- " + nodeToMarkdown(first), ...rest.map(child => outline(child, indent + "  "))].join("\n");
+    }).join("\n");
+  };
+  return doc.content.map(node => outline(node)).join("\n");
+}
+
+// Document notes use one field per line, with JSON for structured values.
+function documentProps(note) {
+  try { return typeof note.props === "string" ? JSON.parse(note.props) : note.props; }
+  catch { return null; }
+}
+
+function documentSource(note) {
+  const fields = Object.assign(Object.create(null), documentProps(note));
+  const markdown = documentMarkdown(note.content).replace(/\r\n?/g, "\n");
+  let body = markdown.trim();
+  let bodyLine = 1 + (markdown.slice(0, markdown.length - markdown.trimStart().length).match(/\n/g)?.length ?? 0);
+  const fieldLines = Object.create(null);
+  const header = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(body);
+  const errors = [];
+  if (header) {
+    body = body.slice(header[0].length);
+    const firstFieldLine = bodyLine + 1;
+    bodyLine += header[0].split("\n").length - 1;
+    for (const [index, line] of header[1].split("\n").entries()) {
+      if (!line.trim()) continue;
+      const pair = /^([^:]+):\s*(.*)$/.exec(line);
+      if (!pair) { errors.push(line); continue; }
+      const key = pair[1].trim(), value = pair[2].trim();
+      fieldLines[key] = firstFieldLine + index;
+      try {
+        fields[key] = /^[\[{"]/.test(value) ? JSON.parse(value) : value;
+      } catch { errors.push(key); }
+    }
+  }
+  return { id: note.id, title: note.title, type: note.type, fields, body, bodyLine, fieldLines, errors };
+}
+
+function documentIndex(notes) {
+  // Match Core's wikilinks, retaining every distinct hit at the winning rank.
+  const normalize = value => value.trim().replace(/\s+/gu, " ").toLocaleLowerCase();
+  const ids = new Map(), titles = new Map(), aliases = new Map();
+  function add(index, value, note) {
+    if (typeof value !== "string") return;
+    const name = normalize(value);
+    if (!name) return;
+    if (!index.has(name)) index.set(name, new Set());
+    index.get(name).add(note);
+  }
+  for (const note of notes) {
+    ids.set(String(note.id), note);
+    add(titles, note.title, note);
+    add(aliases, String(note.id), note);
+    const props = documentProps(note);
+    for (const names of [props?.previousTitles, props?.aliases, props?.titleAliases]) {
+      if (Array.isArray(names)) for (const name of names) add(aliases, name, note);
+    }
+  }
+  const lookup = name => titles.get(name) ?? aliases.get(name);
+  const sources = new Map();
+  return key => {
+    const target = key.split("|", 1)[0].trim();
+    let note;
+    if (target.startsWith("id:")) {
+      note = ids.get(target.slice(3));
+    } else {
+      const whole = normalize(target);
+      const anchor = whole.indexOf("#");
+      const matches = lookup(whole) ?? (anchor > 0 ? lookup(whole.slice(0, anchor).trim()) : null);
+      if (matches?.size > 1) return { error: "ambiguous" };
+      note = matches?.values().next().value;
+    }
+    if (!note) return { error: "missing" };
+    if (!sources.has(note.id)) sources.set(note.id, documentSource(note));
+    return sources.get(note.id);
+  };
+}
+
+export function documentTree(root, notes, defer = false) {
+  const source = documentSource(root), resolve = defer ? null : documentIndex(notes);
+  const tree = { source, children: [], diagnostics: [], continuous: source.fields.flow !== "pages" };
+  const stack = [{ indent: -1, node: tree }];
+  let count = 0;
+  for (const [line, raw] of source.body.split("\n").entries()) {
+    if (!raw.trim()) continue;
+    const item = /^(\s*)(?:[-*+]|\d+\.)\s+(.+)$/.exec(raw);
+    if (!item) { tree.diagnostics.push({ code: "syntax", line: line + 1 }); continue; }
+    const indent = item[1].replace(/\t/g, "    ").length;
+    while (stack.at(-1).indent >= indent) stack.pop();
+    if (stack.length > 12) { tree.diagnostics.push({ code: "depth", line: line + 1 }); continue; }
+    const [, label, flags = ""] = /^(.*?)(?:\s+\{(.*)\})?$/.exec(item[2].trim());
+    const link = /^\[\[(.+?)\]\]$/.exec(label) || /^\[.*?\]\((id:[^)]+)\)$/.exec(label);
+    const node = { id: "p" + ++count, title: label, children: [], diagnostics: [], line: line + 1 };
+    stack.at(-1).node.children.push(node);
+    stack.push({ indent, node });
+    if (link && defer) node.key = link[1];
+    else if (link) {
+      const target = resolve(link[1]);
+      if (target.error) node.diagnostics.push(target.error);
+      else if (target.id === root.id || target.fields.reportit === "document") node.diagnostics.push("cycle");
+      else { node.note = target; node.title = target.title; }
+    } else if (label.startsWith("[[")) node.diagnostics.push("syntax");
+    const options = flags.replace(/(?:^|,)\s*title:\s*("(?:\\.|[^"\\])*")/, (_, value) => {
+      try { node.title = JSON.parse(value); node.override = true; } catch { node.diagnostics.push("syntax"); }
+      return "";
+    });
+    for (const flag of options.split(",").map(s => s.trim()).filter(Boolean)) {
+      if (["ref", "hidden", "unnumbered", "numbered", "diagram"].includes(flag)) node[flag] = true;
+      else node.diagnostics.push("syntax");
+    }
+  }
+  return tree;
+}
+
+// The form and the renderer must agree on which headings and paths exist.
+function* sectionLines(body) {
+  let fence = "";
+  for (const line of body.split("\n")) {
+    const marker = /^ *(~~~+|```+)/.exec(line)?.[1];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker.startsWith(fence)) fence = "";
+    }
+    const match = !fence && /^(#{1,6})\s+(.+)$/.exec(line);
+    yield { line, match };
+  }
+}
+
+function sectionValue(body, heading) {
+  const lines = [];
+  let depth = 0;
+  for (const { line, match } of sectionLines(body)) {
+    if (match && depth && match[1].length <= depth) break;
+    if (depth) lines.push(line);
+    else if (match && match[2].trim() === heading) depth = match[1].length;
+  }
+  return lines.join("\n").trim();
+}
+
+const mappedPath = /^(title|body|props\.[^.[\]]+|section\..+)$/;
+const mappedFormats = ["text", "date", "list"];
+
+function mappedBlocks(node, layout, issue) {
+  const { note } = node;
+  const rich = value => normalizeHeadings(renderMarkdown(value));
+  if (!layout) return rich(note.body);
+  if (layout.type !== "keyValue" || !Array.isArray(layout.rows)) {
+    issue("layout", node);
+    return [];
+  }
+  const rows = [];
+  for (const row of layout.rows) {
+    const path = row?.from, format = row?.format ?? "text";
+    if (typeof path !== "string" || typeof row.label !== "string" ||
+        !mappedPath.test(path) || !mappedFormats.includes(format)) {
+      issue("path", node, String(path));
+      continue;
+    }
+    let value = path.startsWith("section.") ? sectionValue(note.body, path.slice(8))
+      : path.startsWith("props.") ? note.fields[path.slice(6)] : note[path];
+    if (value == null || !String(value).trim()) {
+      if (!row.optional) issue("field", node, path);
+      continue;
+    }
+    if (format === "date") {
+      const writtenDay = String(value).match(/^\d{4}-\d{2}-\d{2}/)?.[0];
+      if (writtenDay) value = writtenDay;
+      else {
+        const date = new Date(value);
+        if (!Number.isFinite(date.getTime())) { issue("field", node, path); continue; }
+        value = [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+          .map((part, i) => String(part).padStart(i === 0 ? 4 : 2, "0")).join("-");
+      }
+    }
+    if (format === "list") value = (Array.isArray(value) ? value : String(value).split("\n"))
+      .map(item => String(item).replace(/^[-*] /, ""))
+      .filter(item => item.trim())
+      .map(item => "- " + item).join("\n");
+    rows.push({ label: row.label, blocks: rich(String(value)) });
+  }
+  const width = Number(layout.width);
+  return [{ kind: "fields", width: width >= 10 && width <= 90 ? width : 20, rows }];
+}
+
+export function documentSections(root, notes, options = {}) {
+  const tree = documentTree(root, notes, true), resolve = documentIndex(notes);
+  const fields = tree.source.fields, diagnostics = [...tree.diagnostics];
+  const issue = (code, node, detail = "") => diagnostics.push({
+    code, severity: code === "hidden" ? "info" : "warning", id: node?.note?.id ?? root.id, title: node?.title ?? root.title, detail, line: node?.line,
+  });
+  const profileName = options.profile ?? fields.profile;
+  const profile = profileName && fields.profiles && Object.hasOwn(fields.profiles, profileName)
+    ? fields.profiles[profileName] : null;
+  let blocked = false;
+  const stop = (...args) => { blocked = true; issue(...args); };
+  if (tree.source.errors.length) stop("syntax", null, tree.source.errors.join(", "));
+  if ((profileName || fields.profiles) && (!Array.isArray(profile?.allow) ||
+      !profile.allow.every(label => typeof label === "string"))) stop("profile", null, profileName);
+  if (blocked) return { tree, sections: [], diagnostics, blocked };
+  const knownLabels = Object.values(fields.profiles ?? {}).flatMap(p => Array.isArray(p?.allow) ? p.allow : [])
+    .filter(label => typeof label === "string");
+  const foldedLabels = new Set(knownLabels.map(label => label.toLocaleLowerCase()));
+  const exclusion = label => {
+    const expected = knownLabels.find(value => value.toLocaleLowerCase() === String(label).toLocaleLowerCase());
+    return expected && !knownLabels.includes(label)
+      ? t("Audience labels are case-sensitive. Use {expected} instead of {actual}.", { expected, actual: label })
+      : "";
+  };
+  const allowed = (source, node) => {
+    if (source.errors.length) { stop("syntax", node, source.errors.join(", ")); return false; }
+    if (!profile) return true;
+    const label = source.fields.audience;
+    if (!label && profile.unknown === "block") { stop("unlabelled", node); return false; }
+    if (label && !profile.allow.includes(label)) { issue("excluded", node, exclusion(label)); return false; }
+    return true;
+  };
+  const template = fields.template && resolve(String(fields.template));
+  if (fields.template && template?.fields?.reportit !== "template") stop(template?.error || "template", null, fields.template);
+  if (template?.errors?.length) stop("syntax", { note: template, title: template.title }, template.errors.join(", "));
+  const layouts = template?.fields?.layouts ?? {};
+  const items = [];
+  function visit(parent, prefix = "", counter = { value: 0 }, depth = 1, inherited = false) {
+    for (const node of parent.children) {
+      if (node.hidden) { issue("hidden", node); continue; }
+      for (const code of node.diagnostics) issue(code, node);
+      if (node.diagnostics.length) continue;
+      if (node.key) {
+        const target = resolve(node.key);
+        if (target.error) { issue(target.error, node); continue; }
+        node.note = target;
+        if (!node.override) node.title = target.title;
+        if (target.id === root.id || target.fields.reportit === "document") { issue("cycle", node); continue; }
+        if (!allowed(target, node)) continue;
+        node.note = audienceSource(target, profile, foldedLabels, resolve, allowed, (code, line, label) => {
+          const location = { note: target, title: target.title, line };
+          if (code === "syntax") stop(code, location, t("Invalid audience marker. Use {audience: label} at the end of a heading, list item or image."));
+          else issue(code, location, label ? exclusion(label) : "");
+        });
+      }
+      node.depth = depth;
+      const unnumbered = node.unnumbered || (inherited && !node.numbered);
+      node.number = unnumbered ? "" : prefix + ++counter.value;
+      items.push(node);
+      if (node.number) visit(node, node.number + ".", undefined, depth + 1);
+      else visit(node, prefix, counter, depth + 1, inherited || !node.note);
+    }
+  }
+  visit(tree);
+  const first = new Map();
+  items.forEach((node, i) => {
+    if (node.note && !node.ref && !first.has(node.note.id)) first.set(node.note.id, i);
+  });
+  const sections = items.map(node => {
+    const { note, title, number } = node;
+    let blocks = [];
+    if (node.ref) {
+      const target = first.get(note?.id);
+      if (target == null) issue("reference", node);
+      else blocks = [{ kind: "reference", target, label: items[target].number || items[target].title }];
+    } else if (note) {
+      const kind = note.fields.kind ?? note.type;
+      const layout = Object.hasOwn(layouts, kind) ? layouts[kind] : null;
+      blocks = mappedBlocks(node, layout, issue);
+      if (node.diagram || layout?.diagram === true) {
+        const diagram = chainDiagram(node, resolve, allowed, profile, issue);
+        if (diagram) blocks.push(diagram);
+      }
+    }
+    return { title, number, depth: node.depth, blocks };
+  });
+  return { tree, sections: blocked ? [] : sections, diagnostics, blocked };
+}
+
+export function documentModel(root, notes, options = {}) {
+  const { tree, sections, diagnostics, blocked } = documentSections(root, notes, options);
+  if (blocked) return { model: null, blocked, diagnostics };
+  const fields = tree.source.fields;
+  const model = reportModel({
+    title: fields.title || root.title, description: [fields.subtitle, fields.version].filter(Boolean).join(" · "),
+    dateText: fields.date, coverLogos: options.coverLogos, continuous: tree.continuous,
+    footer: { pageNumbers: true },
+    sections: sections.map(s => ({ ...s, title: [s.number, s.title].filter(Boolean).join(" ") })),
+  });
+  const depth = Number(fields.depth ?? 12);
+  const history = Array.isArray(fields.history) ? fields.history : [];
+  const cell = value => [{ kind: "text", text: String(value ?? "") }];
+  model.history = { title: t("Change history"), properties: [], blocks: [{
+    kind: "table", head: [t("Version"), t("Date"), t("Author"), t("Comment")].map(cell),
+    rows: history.map(row => ["version", "date", "author", "comment"].map(key => cell(row?.[key]))),
+  }] };
+  const parts = ["cover", "contents", "history", "body"];
+  const order = Array.isArray(fields.parts) ? fields.parts : parts;
+  model.parts = [...new Set(order)].filter(part => parts.includes(part) && (part !== "history" || history.length));
+  if (!model.parts.length) {
+    diagnostics.push({ code: "syntax", id: root.id, title: root.title, detail: "parts" });
+    return { blocked: true, model: null, diagnostics };
+  }
+  if (!model.parts.includes("body")) model.sections = [];
+  // History has its own anchor after all placement IDs, regardless of print order.
+  model.targets = model.parts.flatMap(part => {
+    if (part === "body") return sections.flatMap((s, i) => s.depth <= depth ? [i] : []);
+    if (part === "history" && String(fields.historyInContents) !== "false") return [model.sections.length];
+    return [];
+  });
+  model.toc = model.targets.map(i => (model.sections[i] ?? model.history).title);
+  return { model, diagnostics };
+}
+
+// Share suffix and code-span handling between label discovery and rendering.
+function* audienceLines(text) {
+  let fence = "";
+  for (const [index, line] of text.split("\n").entries()) {
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+    const inCode = Boolean(fence || marker);
+    const heading = !inCode && /^\s*(#{1,6})\s+/.exec(line);
+    const item = !inCode && /^\s*(?:[-*+]|\d+[.)])\s+/.test(line);
+    // Only code examples are exempt from scanning. Mask spans without
+    // changing offsets, then consume at most one supported suffix.
+    const candidate = inCode ? "" : line.replace(/(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)/g, span => "x".repeat(span.length));
+    const suffix = /\{\s*audience\s*:\s*([^{}]+?)\s*\}\s*$/i.exec(candidate);
+    const prefix = suffix ? candidate.slice(0, suffix.index).trimEnd() : candidate;
+    const supported = heading || item || /^\s*!\[[^\]]*\]\([^)]+\)$/.test(prefix);
+    const tag = supported && suffix?.[1].trim() ? suffix : null;
+    const content = tag ? line.slice(0, tag.index).trimEnd() : line;
+    yield { index, content, heading, item, inCode, fenced: Boolean(fence),
+      label: tag?.[1].trim(), rest: tag ? prefix : candidate };
+    if (!fence && marker) fence = marker;
+    else if (fence && marker?.startsWith(fence) && line.trim() === marker) fence = "";
+  }
+}
+
+// Levenshtein distance using one scoring row for each short target.
+function resemblesAudience(key, target) {
+  if (Math.abs(key.length - target.length) > 2) return false;
+  const row = Array.from({ length: target.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= key.length; i++) {
+    let diagonal = row[0];
+    row[0] = i;
+    for (let j = 1; j <= target.length; j++) {
+      const above = row[j];
+      row[j] = Math.min(above + 1, row[j - 1] + 1, diagonal + Number(key[i - 1] !== target[j - 1]));
+      diagonal = above;
+    }
+  }
+  return row[target.length] <= 2;
+}
+
+function invalidAudienceMarker(rest, foldedLabels) {
+  if (!rest.includes("{")) return false;
+  const trailingWord = /\{\s*audience\s*\}\s+([\p{L}\d_-]+)\s*$/iu.exec(rest)?.[1];
+  if (trailingWord && foldedLabels?.has(trailingWord.toLocaleLowerCase())) return true;
+  if (/\{\s*audience\s*\}\s*[:={]/i.test(rest)) return true;
+  const literalFree = rest.replace(/\{\s*audience\s*\}/gi, "");
+  if (/\{[^{}]*\baudience\b/i.test(literalFree)) return true;
+  if (!foldedLabels) return false;
+  for (const [, rawKey, value] of rest.matchAll(/\{([^{}:=]+)[:=]([^{}]*)\}/g)) {
+    if (!foldedLabels.has(value.trim().toLocaleLowerCase())) continue;
+    const key = rawKey.trim().toLowerCase();
+    if (resemblesAudience(key, "audience") || resemblesAudience(key, "audiences")) return true;
+  }
+  return false;
+}
+
+// Remove excluded text before parsing Markdown, including local link labels and image alt text.
+function audienceSource(source, profile, foldedLabels, resolve, allowed, report) {
+  const permitted = label => !profile || profile.allow.includes(label);
+  const clean = (text, firstLine) => {
+    let skipHeading = 0, skipIndent = null;
+    const output = [];
+    for (const { index, content, heading, item, inCode, fenced, label, rest } of audienceLines(text)) {
+      const lineNumber = firstLine == null ? undefined : firstLine + index;
+      if (profile && invalidAudienceMarker(rest, foldedLabels)) {
+        report("syntax", lineNumber);
+        return "";
+      }
+
+      const indent = content.match(/^\s*/)[0].replace(/\t/g, "    ").length;
+      if (!fenced && skipIndent !== null && content.trim() && indent <= skipIndent) skipIndent = null;
+      if (skipIndent !== null) continue;
+      if (heading && heading[1].length <= skipHeading) skipHeading = 0;
+      if (skipHeading) continue;
+      if (label && !permitted(label)) {
+        if (heading) skipHeading = heading[1].length;
+        if (item) skipIndent = indent;
+        report("excluded", lineNumber, label);
+        continue;
+      }
+      let line = content;
+      // Keep fenced labels nonempty so Mermaid can still draw the public diagram.
+      if (profile) {
+        const replacement = inCode ? t("(omitted)") : "";
+        line = line.replace(/!\[[^\]]*\]\(([^)]+)\)/g, (image, path) => {
+          const label = source.fields.assets?.[path];
+          if (!label || permitted(label)) return image;
+          report("excluded", lineNumber, label);
+          return replacement;
+        });
+        line = line.replace(/\[\[([^\]]+)\]\]|(?:\[[^\]]*\])?\((id:[^)]+)\)/g, (link, wiki, id) => {
+          const target = resolve(wiki || id);
+          if (target.error) { report(target.error); return replacement; }
+          return allowed(target, { note: target, title: target.title }) ? link : replacement;
+        });
+      }
+      output.push(line);
+    }
+    return output.join("\n");
+  };
+  const fields = Object.assign(Object.create(null), source.fields);
+  // Chain identifiers are structural, never print the raw list through a template.
+  if (profile) delete fields.steps;
+  for (const [key, value] of Object.entries(fields)) {
+    if (typeof value === "string") fields[key] = clean(value, source.fieldLines[key]);
+    else if (Array.isArray(value) && key !== "steps") fields[key] = value.map(v => typeof v === "string" ? clean(v, source.fieldLines[key]) : v);
+  }
+  return { ...source, body: clean(source.body, source.bodyLine), fields };
+}
+
+function chainDiagram(node, resolve, allowed, profile, issue) {
+  const steps = resolve("id:" + node.note.id).fields.steps;
+  if (!Array.isArray(steps) || !steps.length) { issue("steps", node); return; }
+  const lines = ["flowchart TD"];
+  let previous = [], serial = 0;
+  for (const step of steps) {
+    const group = Array.isArray(step) ? step : [step];
+    if (!group.length || group.length > 12) { issue("steps", node); continue; }
+    const current = [];
+    for (const key of group) {
+      if (typeof key !== "string" || !key.trim()) { issue("steps", node); continue; }
+      const job = resolve(key);
+      if (job.error) { issue(job.error, node, key); continue; }
+      if (job.id === node.note.id) { issue("cycle", node); continue; }
+      let title = job.title;
+      if (!allowed(job, { note: job, title })) {
+        if (profile?.omitted === "drop") continue;
+        title = t("(step omitted)");
+      } else if ((job.fields.kind ?? job.type) !== "job") {
+        issue("job", node, key);
+        continue;
+      }
+      const id = "step" + ++serial;
+      const label = String(title).replace(/\s+/g, " ").replace(/[^\p{L}\p{N} .,_()-]/gu,
+        char => "#" + char.codePointAt(0) + ";");
+      lines.push('  ' + id + '["' + label + '"]');
+      for (const from of previous) lines.push("  " + from + " --> " + id);
+      current.push(id);
+    }
+    if (current.length) previous = current;
+  }
+  if (serial) return { kind: "code", lang: "mermaid", text: lines.join("\n") };
+}
+
+function documentPanel(context, pool) {
+  const button = (textContent, className = "reportit-chip") => el("button", { type: "button", className, textContent });
+  const heading = textContent => el("h3", { className: "reportit-col-head", textContent });
+  const search = el("input", { type: "search", className: "reportit-search", placeholder: t("Search titles…"), ariaLabel: t("Document note") });
+  const list = el("div", { className: "reportit-doc-list" });
+  const profiles = el("div", { className: "reportit-bulkrow" });
+  const selection = heading(t("Choose a document note to preview."));
+  const status = el("p", { className: "rp-note", role: "status" });
+  const generate = button(t("Preview document"), "reportit-generate");
+  generate.disabled = true;
+  const diagnostics = el("div", { className: "reportit-col reportit-diagnostics", hidden: true });
+  const help = el("details", { className: "reportit-doc-help" }, [
+    el("summary", { textContent: t("New document") }),
+    el("p", { className: "rp-note", textContent: t("Create three notes with the titles below. Copy each example into its note. Settings go between the two --- lines. Pick links with [[. They keep working after a rename.") }),
+  ]);
+  for (const [title, textContent] of [
+  [
+    "Atlas",
+    "---\nreportit: document\ntemplate: Grid\nprofiles: {\"guest\":{\"allow\":[\"public\"],\"unknown\":\"block\"}}\nprofile: guest\n---\n- Sky\n  - [[Cirrus]]\n  - [[Cirrus]] {ref}"
+  ],
+  [
+    "Grid",
+    "---\nreportit: template\nlayouts: {\"job\":{\"type\":\"keyValue\",\"rows\":[{\"label\":\"Cloud\",\"from\":\"body\"}]}}\n---"
+  ],
+  [
+    "Cirrus",
+    "---\nkind: job\naudience: public\n---\nIce crystals."
+  ]
+]) {
+    help.append(heading(title), el("pre", { textContent }));
+  }
+  help.append(el("p", { className: "rp-note", textContent: t("Reopen ReportIt and preview Atlas for guest. Under Sky, the first Cirrus link prints a Cloud row using Grid. The second links back to it.") }));
+  const settings = settingsEditor(context);
+  const panel = el("div", { className: "reportit-builder", hidden: true }, [
+    el("div", { className: "reportit-col" }, [heading(t("Document note")), search, list, help]),
+    el("div", { className: "reportit-col" }, [selection, heading(t("Audience")), profiles, diagnostics, generate, status]),
+    settings.root,
+  ]);
+  let selected, profile, documents;
+  function showList() {
+    documents ??= pool.filter(note => /reportit/i.test(note.content + note.props) && documentSource(note).fields.reportit === "document");
+    list.replaceChildren();
+    for (const note of documents) {
+      if (!note.title.toLowerCase().includes(search.value.trim().toLowerCase())) continue;
+      const choice = button(note.title);
+      choice.title = String(note.id);
+      choice.dataset.on = note.id === selected ? "yes" : "no";
+      choice.onclick = () => {
+        selected = note.id;
+        selection.textContent = note.title;
+        diagnostics.hidden = true;
+        generate.disabled = false;
+        const fields = documentSource(note).fields;
+        profile = fields.profile;
+        profiles.replaceChildren();
+        const keys = Object.keys(fields.profiles ?? {});
+        if (!keys.length) profiles.append(el("span", { className: "rp-note", textContent: t("All readers") }));
+        for (const key of keys) {
+          const chip = button(key);
+          chip.dataset.on = profile === key ? "yes" : "no";
+          chip.onclick = () => {
+            profile = key;
+            diagnostics.hidden = true;
+            for (const other of profiles.children) other.dataset.on = other === chip ? "yes" : "no";
+          };
+          profiles.append(chip);
+        }
+        showList();
+      };
+      list.append(choice);
+    }
+    if (!list.childElementCount) list.append(el("p", { className: "rp-note", textContent: t("No document notes found") }));
+  }
+  search.oninput = showList;
+  function build(notes, coverLogos) {
+    const source = notes.find(n => n.id === selected);
+    const result = source && documentSource(source).fields.reportit === "document"
+      ? documentModel(source, notes, { profile, coverLogos })
+      : { diagnostics: [{ code: "missing", title: selection.textContent }] };
+    const messages = {
+      missing: t("Missing note"), ambiguous: t("Ambiguous title"), syntax: t("Invalid syntax"),
+      cycle: t("Document cycle"), depth: t("Maximum depth exceeded"), template: t("Invalid template"),
+      layout: t("Invalid template"), path: t("Invalid field path"), field: t("Missing or invalid field"),
+      reference: t("Missing full placement"), profile: t("Invalid profile"), unlabelled: t("Audience label required"),
+      excluded: t("Excluded by profile"), hidden: t("Info · Hidden placement"), steps: t("Invalid steps"), job: t("Expected a job"),
+    };
+    diagnostics.replaceChildren(heading(t("Diagnostics")));
+    diagnostics.hidden = !result.diagnostics.length;
+    for (const entry of result.diagnostics) {
+      const open = button([messages[entry.code], entry.title, entry.detail, entry.line].filter(Boolean).join(" · "), "reportit-bulk");
+      open.dataset.severity = entry.severity ?? "warning";
+      open.onclick = () => context.ui.openObject(entry.id ?? selected);
+      diagnostics.append(open);
+    }
+    return result;
+  }
+  return { panel, generate, diagnostics, status, build, showList, settings };
+}
+
+// Read-only settings forms. Keep entries in arrays so a duplicate name
+// never overwrites an earlier entry before validation can report it.
+export function settingsCatalog(notes) {
+  const kinds = new Map(), labels = new Set(), targets = [];
+  for (const note of notes) {
+    const source = documentSource(note);
+    const { fields, body } = source;
+    if (["template", "document"].includes(fields.reportit)) {
+      targets.push({ id: note.id, title: note.title, key: fields.reportit === "template" ? "layouts" : "profiles" });
+      continue;
+    }
+    const kind = fields.kind ?? note.type ?? "note";
+    if (typeof fields.audience === "string" && fields.audience.trim()) labels.add(fields.audience);
+    if (fields.assets && typeof fields.assets === "object" && !Array.isArray(fields.assets)) {
+      for (const label of Object.values(fields.assets)) {
+        if (typeof label === "string" && label.trim()) labels.add(label);
+      }
+    }
+    for (const { label, rest } of audienceLines(body)) {
+      if (label && !invalidAudienceMarker(rest)) labels.add(label);
+    }
+    if (typeof kind !== "string" || !kind.trim()) continue;
+    if (!kinds.has(kind)) kinds.set(kind, new Set(["title", "body"]));
+    const paths = kinds.get(kind);
+    for (const key of Object.keys(fields)) if (mappedPath.test("props." + key)) paths.add("props." + key);
+    for (const { match } of sectionLines(body)) {
+      if (match) {
+        const heading = match[2].trim().replace(/\s*\{\s*audience\s*:[^{}]*\}$/i, "").trim();
+        if (heading) paths.add("section." + heading);
+      }
+    }
+  }
+  return { kinds, labels, targets };
+}
+
+function settingsLines(note, key) {
+  const header = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(documentMarkdown(note.content).replace(/\r\n?/g, "\n").trim());
+  return header ? header[1].split("\n").filter(line => line.split(":", 1)[0].trim() === key) : [];
+}
+
+// JSON.parse keeps only the last duplicate key. Reject duplicates in an
+// already parsed settings line before the form can copy a lossy replacement.
+function repeatedSettingKey(line) {
+  const scopes = [];
+  for (const token of line.matchAll(/"(?:\\.|[^"\\])*"\s*:?|[{}]/g)) {
+    const text = token[0];
+    if (text === "{") scopes.push(new Set());
+    else if (text === "}") scopes.pop();
+    else if (text.endsWith(":") && scopes.length) {
+      const key = JSON.parse(text.slice(0, -1));
+      const scope = scopes.at(-1);
+      if (scope.has(key)) return true;
+      scope.add(key);
+    }
+  }
+  return false;
+}
+
+export function settingsDraft(note, key) {
+  const { fields, errors } = documentSource(note);
+  const template = key === "layouts";
+  const data = Object.hasOwn(fields, key) ? fields[key] : {};
+  const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  const unsupported = (value, keys) => !record(value) || Object.keys(value).some(k => !keys.includes(k));
+  const lines = settingsLines(note, key);
+  if (fields.reportit !== (template ? "template" : "document") || errors.length || !record(data) ||
+      lines.length > 1 || (lines.length && repeatedSettingKey(lines[0]))) return { error: t("Check the note type, JSON and duplicate settings lines.") };
+  const entries = [];
+  for (const [name, value] of Object.entries(data)) {
+    const badShape = template
+      ? unsupported(value, ["type", "width", "diagram", "rows"]) || !Array.isArray(value.rows) ||
+        value.rows.some(row => unsupported(row, ["label", "from", "format", "optional"]))
+      : unsupported(value, ["allow", "unknown", "omitted"]) || !Array.isArray(value.allow);
+    if (badShape) return { error: t("Unsupported keys or structure. Edit this entry in the note.") + " " + name };
+    entries.push({ name, value: structuredClone(value) });
+  }
+  if (template) return { key, entries };
+  // Retain original choices even after toggling a label off in this draft.
+  const savedLabels = new Set(entries.flatMap(({ value }) => value.allow)
+    .filter(label => typeof label === "string" && label.trim()));
+  return { key, entries, active: fields.profile, savedLabels };
+}
+
+export function validateSettings(draft, catalog) {
+  const errors = new Map(), data = [];
+  const { key, entries, active } = draft;
+  const required = t("Required");
+  const invalid = t("Invalid value");
+  const named = value => typeof value === "string" && value.trim() && !/[\r\n]/.test(value);
+  if (!entries.length) errors.set("entries", required);
+  if (active && !entries.some(entry => entry.name === active)) {
+    errors.set("active", t("Keep the selected profile or change profile in the note first.") + " " + active);
+  }
+  for (const [i, { name, value }] of entries.entries()) {
+    const check = (field, condition, message = invalid) => {
+      if (!condition) errors.set(i + "." + field, message);
+    };
+    check("name", named(name), required);
+    if (entries.some((other, j) => j !== i && name === other.name)) check("name", false, t("Duplicate name"));
+    if (key === "layouts") {
+      const paths = catalog.kinds.get(name);
+      if (named(name) && !paths) check("name", false, t("No notes of this kind"));
+      check("type", value.type === "keyValue", t("Only keyValue is supported"));
+      const width = value.width;
+      const validWidth = width === undefined || (["string", "number"].includes(typeof width) &&
+        /^\d+(?:\.\d+)?$/.test(String(width)) && Number(width) >= 10 && Number(width) <= 90);
+      check("width", validWidth, t("Enter a percentage from 10 to 90"));
+      check("diagram", value.diagram === undefined || typeof value.diagram === "boolean");
+      check("rows", value.rows.length > 0, t("Add a row"));
+      for (const [j, row] of value.rows.entries()) {
+        const prefix = "rows." + j + ".";
+        check(prefix + "label", named(row.label), required);
+        check(prefix + "from", typeof row.from === "string" && mappedPath.test(row.from) &&
+          paths?.has(row.from), t("Choose a field present on this kind of note"));
+        check(prefix + "format", row.format === undefined || mappedFormats.includes(row.format));
+        check(prefix + "optional", row.optional === undefined || typeof row.optional === "boolean");
+      }
+      data.push([name, width === undefined || !validWidth ? value : { ...value, width: Number(width) }]);
+    } else {
+      check("allow", value.allow.length && new Set(value.allow).size === value.allow.length &&
+        value.allow.every(label => catalog.labels.has(label) || draft.savedLabels?.has(label)), t("Choose existing labels once each"));
+      check("unknown", value.unknown === undefined || ["block", "include"].includes(value.unknown));
+      check("omitted", value.omitted === undefined || ["box", "drop"].includes(value.omitted));
+      data.push([name, value]);
+    }
+  }
+  return { errors, line: errors.size ? "" : key + ": " + JSON.stringify(Object.fromEntries(data)) };
+}
+
+export function settingsApplied(note, key, line) {
+  if (!note || !line) return false;
+  const lines = settingsLines(note, key);
+  return lines.length === 1 && lines[0] === line && !settingsDraft(note, key).error;
+}
+
+// The last copied line survives leaving the plugin to paste into a note.
+// Keep it in memory only, scoped to the source ID and the setting.
+let pendingSetting = null;
+
+function settingsEditor(context) {
+  const box = (className, ...children) => el("div", { className }, children);
+  const stack = (...children) => box("reportit-col", ...children);
+  const bar = (...children) => box("reportit-bulkrow", ...children);
+  const note = textContent => el("p", { className: "rp-note", textContent });
+  const button = (textContent, onclick, className = "reportit-bulk") =>
+    el("button", { type: "button", className, textContent, onclick });
+  const root = el("details", { className: "reportit-settings" }, [
+    el("summary", { textContent: t("Edit templates and profiles") }),
+  ]);
+  const body = box("reportit-col reportit-settings-body");
+  const targets = bar(), form = stack(), receipt = stack();
+  root.append(body);
+  body.append(targets, receipt, form);
+  let disposed = false, catalog, selected, draft, revision = 0;
+  const controls = [], errors = new Map();
+  function clearForm() {
+    for (const control of controls.splice(0)) control.dispose();
+    errors.clear();
+    form.replaceChildren();
+  }
+  function showReceipt() {
+    receipt.replaceChildren();
+    const pending = pendingSetting;
+    if (!pending) return;
+    const message = note("");
+    message.role = "status";
+    const check = button(t("Check applied"), async () => {
+      check.disabled = true;
+      try {
+        const current = await context.data.objects.get(pending.id);
+        const matches = settingsApplied(current, pending.key, pending.line);
+        message.textContent = matches ? t("Applied. The note matches the copied line.") : t("Not applied. Check the note and the pasted line.");
+      } catch {
+        message.textContent = t("Could not read the note.");
+      } finally { check.disabled = false; }
+    });
+    receipt.append(note((pending.manual ? t("Manual copy") : t("Last copied")) + " · " + pending.title + " · " + pending.key),
+      bar(button(t("Open note"), () => context.ui.openObject(pending.id)), check,
+        button(t("Dismiss"), () => { pendingSetting = null; showReceipt(); })), message);
+  }
+  const output = el("pre", { className: "reportit-setting-line" });
+  const status = note("");
+  status.role = "status";
+  const copy = button(t("Copy"), async () => {
+    const { line } = validateSettings(draft, catalog);
+    if (!line) return;
+    const pending = { id: selected.id, title: selected.title, key: draft.key, line };
+    copy.disabled = true;
+    try {
+      await navigator.clipboard.writeText(line);
+      pendingSetting = pending;
+      if (!disposed) { showReceipt(); status.textContent = t("Copied. Paste the line into the source note."); }
+    } catch {
+      status.textContent = t("Clipboard unavailable. Select and copy the line manually.");
+      // Manual copies must be checkable too, without claiming clipboard success.
+      pendingSetting = { ...pending, manual: true };
+      if (!disposed) showReceipt();
+    } finally { copy.disabled = output.hidden; }
+  }, "reportit-generate");
+  function validate() {
+    const result = validateSettings(draft, catalog);
+    for (const [path, message] of errors) message.textContent = result.errors.get(path) ?? "";
+    copy.disabled = output.hidden = !result.line;
+    output.textContent = result.line;
+    status.textContent = "";
+  }
+  function error(path) {
+    const message = el("p", { className: "reportit-setting-error", role: "alert" });
+    errors.set(path, message);
+    return message;
+  }
+  function field(path, label, control) {
+    return box("reportit-setting", el("span", { textContent: label }), control, error(path));
+  }
+  function input(path, label, value, update, placeholder = "") {
+    const control = el("input", { type: "text", className: "reportit-title-input",
+      value: String(value ?? ""), ariaLabel: label, placeholder });
+    control.oninput = () => { update(control.value); validate(); };
+    return field(path, label, control);
+  }
+  function picker(path, label, value, choices, update) {
+    const mount = box("reportit-select-mount");
+    const options = choices.map(([value, label]) => ({ value, label }));
+    if (typeof value !== "string") value = "";
+    if (value && !options.some(o => o.value === value)) options.unshift({ value, label: value, disabled: true });
+    controls.push(context.ui.mountSelect(mount, {
+      ariaLabel: label, value, options, placeholder: t("Choose…"),
+      onChange: next => { update(next); render(); },
+    }));
+    return field(path, label, mount);
+  }
+  function toggle(path, label, object, key) {
+    const chip = button(label, () => { object[key] = object[key] !== true; render(); }, "reportit-chip");
+    chip.dataset.on = object[key] === true ? "yes" : "no";
+    chip.setAttribute("aria-pressed", String(object[key] === true));
+    return box("reportit-setting", chip, error(path));
+  }
+  function remove(items, index) {
+    return button(t("Remove"), () => { items.splice(index, 1); render(); });
+  }
+  function layoutCard(card, entry, prefix) {
+    const layout = entry.value;
+    const kinds = [...catalog.kinds.keys()].sort().map(kind => [kind, kind]);
+    card.append(box("reportit-settings-grid",
+      picker(prefix + "name", t("Note kind"), entry.name, kinds, value => { entry.name = value; }),
+      picker(prefix + "type", t("Layout type"), layout.type, [["keyValue", "keyValue"]], value => { layout.type = value; }),
+      input(prefix + "width", t("Label width (%)"), layout.width, value => { layout.width = value; }, t("Default (20)")),
+      toggle(prefix + "diagram", t("Diagram"), layout, "diagram")));
+    const paths = [...(catalog.kinds.get(entry.name) ?? [])].map(path =>
+      [path, path === "title" ? t("Title") : path === "body" ? t("Body") : path]);
+    const formats = [["text", t("Text")], ["list", t("List")], ["date", t("Date")]];
+    for (const [index, row] of layout.rows.entries()) {
+      const key = prefix + "rows." + index + ".";
+      const move = delta => {
+        const next = index + delta;
+        [layout.rows[index], layout.rows[next]] = [layout.rows[next], row];
+        render();
+      };
+      const up = button(t("Move up"), () => move(-1));
+      const down = button(t("Move down"), () => move(1));
+      up.disabled = index === 0;
+      down.disabled = index + 1 === layout.rows.length;
+      card.append(box("reportit-col reportit-field-row",
+        box("reportit-settings-grid",
+          input(key + "label", t("Row label"), row.label, value => { row.label = value; }),
+          picker(key + "from", t("Source field"), row.from, paths, value => { row.from = value; }),
+          picker(key + "format", t("Format"), row.format ?? "text", formats, value => { row.format = value; }),
+          toggle(key + "optional", t("Optional"), row, "optional")),
+        bar(note(String(index + 1)), up, down, remove(layout.rows, index))));
+    }
+    card.append(error(prefix + "rows"), bar(button(t("Add row"), () => {
+      layout.rows.push({ label: "", from: "", format: "text", optional: false });
+      render();
+    })));
+  }
+  function profileCard(card, entry, prefix) {
+    const value = entry.value;
+    const chips = bar();
+    for (const label of new Set([...catalog.labels, ...draft.savedLabels, ...value.allow])) {
+      const active = value.allow.includes(label);
+      const caption = catalog.labels.has(label) ? label : String(label) + " · " + t("Not found on notes");
+      const chip = button(caption, () => {
+        if (active) value.allow = value.allow.filter(l => l !== label);
+        else value.allow.push(label);
+        render();
+      }, "reportit-chip");
+      chip.dataset.on = active ? "yes" : "no";
+      chip.setAttribute("aria-pressed", String(active));
+      chips.append(chip);
+    }
+    if (!chips.childElementCount) chips.append(note(t("Add audience labels to source notes first.")));
+    card.append(box("reportit-settings-grid",
+      input(prefix + "name", t("Profile name"), entry.name, name => { entry.name = name; }),
+      picker(prefix + "unknown", t("Unlabelled notes"), value.unknown ?? "include",
+        [["block", t("Block")], ["include", t("Include")]], next => { value.unknown = next; }),
+      picker(prefix + "omitted", t("Excluded steps"), value.omitted ?? "box",
+        [["box", t("Neutral box")], ["drop", t("Drop")]], next => { value.omitted = next; })),
+      field(prefix + "allow", t("Allowed labels"), chips));
+  }
+  function render() {
+    clearForm();
+    const template = draft.key === "layouts";
+    form.append(el("h3", { className: "reportit-col-head", textContent: selected.title }),
+      note(template ? t("Only keyValue layouts and fields found on notes of each kind are available. This form cannot edit note bodies, styles or custom layouts.")
+        : t("Labels come from notes, markers, assets and saved profiles. Edit the default profile and source labels in the notes.")));
+    draft.entries.forEach((entry, i) => {
+      const card = box("reportit-col reportit-settings-card");
+      if (template) layoutCard(card, entry, i + ".");
+      else profileCard(card, entry, i + ".");
+      card.append(bar(button(template ? t("Remove layout") : t("Remove profile"), () => {
+        draft.entries.splice(i, 1); render();
+      })));
+      form.append(card);
+    });
+    form.append(error("entries"), error("active"), bar(button(template ? t("Add layout") : t("Add profile"), () => {
+      draft.entries.push({ name: "", value: template ? { type: "keyValue", width: 20, rows: [] }
+        : { allow: [], unknown: "block", omitted: "box" } });
+      render();
+    })), note(t("Replace the matching settings line between the two --- lines. If absent, insert it there. Return here to check the last copied line.")),
+    output, bar(copy, status));
+    validate();
+  }
+  async function open(target) {
+    const request = ++revision;
+    clearForm();
+    selected = target;
+    for (const chip of targets.children) chip.dataset.on = chip.dataset.id === String(target.id) ? "yes" : "no";
+    try {
+      const source = await context.data.objects.get(target.id);
+      if (disposed || request !== revision) return;
+      if (!source) throw new Error();
+      draft = settingsDraft(source, target.key);
+      if (draft.error) form.append(note(draft.error));
+      else render();
+    } catch { if (!disposed && request === revision) form.append(note(t("Could not read the note."))); }
+  }
+  root.ontoggle = async () => {
+    if (!root.open || disposed) return;
+    showReceipt();
+    if (catalog) return;
+    try {
+      catalog = settingsCatalog(await context.data.objects.query({ limit: 5000 }));
+      if (disposed) return;
+      targets.replaceChildren();
+      for (const target of catalog.targets) {
+        const label = target.key === "layouts" ? t("Template") : t("Profiles");
+        const chip = button(label + " · " + target.title, () => open(target), "reportit-chip");
+        chip.dataset.id = target.id;
+        targets.append(chip);
+      }
+      if (!targets.childElementCount) targets.append(note(t("Create a template or document note first.")));
+    } catch { targets.append(note(t("Could not read the note."))); }
+  };
+  return { root, dispose() { disposed = true; clearForm(); } };
+}

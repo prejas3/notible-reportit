@@ -319,7 +319,7 @@ assert.ok(source.includes("readTags(o.props)"), "pool rows carry their tags, rea
 // not a native <select> (which looks like a bare browser control, not the
 // app's own nb-select dropdowns)
 assert.ok(!/el\("select"/.test(source), "no native <select> is built by hand anymore");
-assert.ok((source.match(/context\.ui\.mountSelect\(/g) || []).length === 3, "container, tag and footer-alignment each mount the themed Select");
+assert.ok((source.slice(0, source.indexOf("function settingsEditor(")).match(/context\.ui\.mountSelect\(/g) || []).length === 4, "container, tag, page flow and footer-alignment each mount the themed Select");
 assert.ok(source.includes("for (const control of mountedControls) control.dispose()"), "mounted Select controls are disposed with the surface");
 
 // --- drag auto-scroll: dragging toward the pick list's edge scrolls it,
@@ -443,3 +443,388 @@ console.log("diagrams ok");
   assert.ok(source.includes('["status", "priority", "due"]'), "status, priority and due are on by default");
 }
 console.log("0.1.16 ok");
+
+import { documentTree } from "./main.js";
+const docNote = (body, fields = "") => ({ id: "root", title: "Atlas", content: "---\nreportit: document\n" + fields + "---\n" + body });
+const seed = { id: "a", title: "Renamed", content: "Clouds" };
+const outline = docNote('- Sky\n  - [[id:a]]\n  - [[id:a]] {title: "Blue, pale"}\n  - [[id:a]] {ref}\n- [[Lost]]\n- [[Renamed]]\n- [[id:root]]');
+const tree = JSON.parse(JSON.stringify(documentTree(outline, [outline, seed, { ...seed, id: "b" }])));
+assert.deepEqual(tree.children.map(n => n.diagnostics), [[], ["missing"], ["ambiguous"], ["cycle"]]);
+const repeats = tree.children[0].children;
+assert.deepEqual(repeats.map(n => n.title), ["Renamed", "Blue, pale", "Renamed"]);
+assert.equal(new Set(repeats.map(n => n.id)).size, 3);
+assert.ok(repeats.every(n => n.note.id === "a") && repeats[2].ref);
+assert.equal(documentTree(docNote(Array.from({ length: 13 }, (_, i) => " ".repeat(i) + "- Level").join("\n")), []).diagnostics[0].code, "depth");
+
+import { documentSections } from "./main.js";
+const layouts = {
+  job: { type: "keyValue", width: 20, rows: [
+    { label: "Name", from: "title" }, { label: "Sky", from: "section.Sky" },
+    { label: "Code", from: "props.code", optional: true },
+  ] },
+  chain: { type: "keyValue", width: 16, rows: [{ label: "Steps", from: "body" }] },
+};
+const templateNote = data => ({ id: "tpl", title: "Cards", content: "---\nreportit: template\nlayouts: " + JSON.stringify(data) + "\n---" });
+const job = { ...seed, content: "---\nkind: job\n---\n## Sky\n- Cool\n- Warm\n\n## Sea\nBlue" };
+const chain = { id: "c", title: "Day", content: "---\nkind: chain\n---\nMorning" };
+const mapped = docNote("- [[id:a]]\n- [[id:c]]\n- [[id:a]]\n- [[id:a]] {ref}", "template: Cards\n");
+const buildCards = (data, item = job) => documentSections(mapped, [templateNote(data), item, chain]);
+const cards = buildCards(layouts);
+assert.deepEqual(cards.diagnostics, []);
+assert.deepEqual(cards.sections.map(s => s.blocks[0].width), [20, 16, 20, undefined]);
+assert.equal(cards.sections[0].blocks[0].rows.length, 2);
+assert.equal(cards.sections[0].blocks[0].rows[1].blocks[0].kind, "list");
+assert.equal(cards.sections[3].blocks[0].target, 0);
+assert.equal(buildCards(layouts, { ...job, props: '{"code":"A"}' }).sections[0].blocks[0].rows.length, 3);
+assert.deepEqual(buildCards({ job: { type: "keyValue", rows: [{ label: "X", from: "bad.path" }, { label: "Y", from: "props.absent" }] } }).diagnostics.slice(0, 2).map(d => d.code), ["path", "field"]);
+assert.equal(documentSections(docNote("- [[id:a]] {ref}"), [job]).diagnostics[0].code, "reference");
+
+import { documentModel } from "./main.js";
+const historyRows = Array.from({ length: 20 }, (_, i) => ({ version: i, comment: "Edit" }));
+const numbered = documentModel(docNote("- Intro {unnumbered}\n- Sky\n  - [[id:a]]\n  - Skip {hidden}\n  - [[id:a]]", "history: " + JSON.stringify(historyRows) + "\n"), [seed]).model;
+assert.deepEqual(numbered.toc, ["Change history", "Intro", "1 Sky", "1.1 Renamed", "1.2 Renamed"]);
+assert.deepEqual(numbered.toc.slice(1), numbered.sections.map(s => s.title));
+assert.equal(numbered.history.blocks[0].rows.length, 20);
+
+const profiles = { guest: { allow: ["public"], unknown: "block" }, staff: { allow: ["public", "internal"] } };
+const audienceDoc = docNote("- [[id:a]]\n- [[id:b]]\n  - [[Lost]]\n- [[id:c]]\n- [[id:b]] {ref}", "profiles: " + JSON.stringify(profiles) + "\nprofile: guest\n");
+const restricted = { id: "b", title: "Secret", content: "---\naudience: internal\n---\nSecret" };
+const published = { ...seed, content: "---\naudience: public\n---\n[Secret](id:b)\n![Secret](media/example.png) {audience: internal}\n## Secret {audience: internal}\n[[Lost]]\n### Secret\n## Visible\nSafe" };
+const sharedChain = { ...chain, props: { audience: "public" } };
+const sources = [published, restricted, sharedChain];
+const guest = documentModel(audienceDoc, sources);
+assert.deepEqual(guest.model.toc, ["1 Renamed", "2 Day"]);
+assert.doesNotMatch(JSON.stringify(guest.model), /Secret|example.png/);
+assert.ok(guest.diagnostics.some(d => d.code === "excluded") && !guest.diagnostics.some(d => d.code === "missing"));
+assert.match(JSON.stringify(documentModel(audienceDoc, sources, { profile: "staff" }).model), /Secret/);
+assert.equal(documentModel(audienceDoc, [seed, restricted, chain]).model, null);
+assert.equal(documentModel(audienceDoc, sources, { profile: "typo" }).blocked, true);
+assert.ok(documentModel(docNote("- [[id:a]] {hidden}\n- [[id:a]] {ref}"), [seed]).diagnostics.some(d => d.code === "reference"));
+
+const flowJobs = ["Start", 'Rain"] --> X', "Secret", "Finish"].map((title, i) => ({
+  id: String(i), title, props: { kind: "job", audience: i === 2 ? "internal" : "public" },
+}));
+const route = { ...sharedChain, props: { audience: "public", steps: ["id:0", ["id:1", "id:2"], "id:3"] } };
+const charts = documentModel(docNote("- [[id:c]] {diagram}\n- [[id:d]] {diagram}", "profiles: " + JSON.stringify(profiles) + "\nprofile: guest\n"),
+  [...flowJobs, route, { ...route, id: "d" }]);
+const flows = charts.model.sections.map(s => diagramSourcesIn(s.blocks)[0]);
+assert.equal(flows[0], flows[1]);
+assert.match(flows[0], /step1 --> step2[\s\S]+step1 --> step3[\s\S]+step2 --> step4[\s\S]+step3 --> step4/);
+assert.match(flows[0], /step omitted/);
+assert.doesNotMatch(flows[0], /Secret|--> X/);
+assert.deepEqual(documentModel(docNote("- [[id:c]] {diagram}"), [seed, { ...chain, props: { steps: ["id:c", "id:a", "id:x"] } }]).diagnostics.map(d => d.code), ["cycle", "job", "missing"]);
+
+// Acceptance: rebuilding re-reads both placements without mutating workspace records.
+import { createHash } from "node:crypto";
+const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const collection = [mapped, templateNote(layouts), job, chain];
+const initial = digest(collection);
+const initialReport = documentModel(mapped, collection);
+assert.equal(digest(collection), initial);
+assert.equal(initialReport.model.sections.filter(s => s.title.includes("Renamed")).length, 3);
+const edited = { ...job, title: "Altocumulus", parent_id: "Clouds", content: job.content.replace("Cool", "Brisk") };
+const changed = collection.map(n => n === job ? edited : n);
+const afterEdit = digest(changed);
+const rebuilt = documentModel(mapped, changed);
+assert.equal(digest(changed), afterEdit);
+assert.equal(JSON.stringify(rebuilt.model.sections).split("Brisk").length, 3);
+assert.equal(rebuilt.model.sections[3].blocks[0].label, "1");
+const paragraphOf = text => ({ type: "paragraph", content: [{ type: "text", text }] });
+const nested = (...content) => ({ type: "bulletList", content: [{ type: "listItem", content }] });
+const procedure = { id: "sop", title: "SOP", content: JSON.stringify({ type: "doc", content: [
+  paragraphOf("---"), paragraphOf("reportit: document"), paragraphOf("---"),
+  nested(paragraphOf("Observe"), nested(paragraphOf("[[id:a]]"))),
+] }) };
+assert.deepEqual(documentModel(procedure, [edited]).model.toc, ["1 Observe", "1.1 Altocumulus"]);
+const handbook = documentModel(docNote("- API\n  - [[id:a]]"), [{ ...seed, content: "~~~\nGET /weather\n~~~" }]);
+assert.equal(handbook.model.sections[1].blocks[0].text, "GET /weather");
+console.log("Document Builder acceptance passed.");
+
+// Picker links must keep following the same note after a rename.
+const pickerNotes = [
+  { id: "n1", title: "Job B", props: { previousTitles: ["Job A"], aliases: ["job a"] } },
+  { id: "n2", title: "Job C", props: JSON.stringify({ titleAliases: ["Third"], aliases: ["C task"] }) },
+];
+const pickerTree = (keys, notes = pickerNotes) =>
+  documentTree(docNote(keys.map(key => "- [[" + key + "]]").join("\n")), notes).children;
+assert.deepEqual(pickerTree(["Job A", "Job C|the C job", "job c", "Job C#Steps", "id:n1"])
+  .map(node => node.note?.id), ["n1", "n2", "n2", "n2", "n1"]);
+assert.deepEqual(pickerTree(["  JOB   a ", "third#Steps|label", "c task", "Job C#Steps"], [
+  ...pickerNotes, { id: "literal", title: "Job C#Steps" },
+]).map(node => node.note?.id), ["n1", "n2", "n2", "literal"]);
+const collision = [...pickerNotes, { id: "other", title: " JOB  C ", props: { aliases: ["Job A"] } }];
+assert.deepEqual(pickerTree(["Job C", "Job A#Steps"], collision).map(node => node.diagnostics),
+  [["ambiguous"], ["ambiguous"]]);
+assert.equal(pickerTree(["Job A"], [...collision, { id: "now", title: "job a" }])[0].note.id, "now");
+const renamedTemplate = { ...templateNote(layouts), title: "New grid", props: '{"previousTitles":["Cards"]}' };
+assert.equal(documentModel(mapped, [renamedTemplate, job, chain]).model.sections[0].blocks[0].kind, "fields");
+const namedRoute = { ...chain, props: { steps: ["Job A", "Job C#Steps"] } };
+const namedDoc = docNote("- [[Day]] {diagram}");
+const namedJobs = pickerNotes.map(note => ({ ...note, type: "job" }));
+const namedFlow = documentModel(namedDoc, [namedRoute, ...namedJobs]);
+assert.match(diagramSourcesIn(namedFlow.model.sections[0].blocks)[0], /Job B[\s\S]+Job C/);
+assert.equal(documentModel(namedDoc, [namedRoute, ...namedJobs, collision[2]]).diagnostics[0].code, "ambiguous");
+
+// Template dates preserve the written calendar day, even near midnight.
+const formattedRows = value => buildCards({
+  job: { type: "keyValue", rows: [
+    { label: "Day", from: "props.day", format: "date" },
+    { label: "Items", from: "section.Sky", format: "list" },
+  ] },
+}, { ...job, props: { day: value }, content: "---\nkind: job\n---\n## Sky\nfirst\n\nsecond\n- third" })
+  .sections[0].blocks[0].rows;
+for (const [value, expected] of [
+  ["2026-12-15", "2026-12-15"],
+  ["2026-12-15 00:30", "2026-12-15"],
+  ["2026-12-15T00:00:00+01:00", "2026-12-15"],
+  ["2026-06-15 01:30", "2026-06-15"],
+  [new Date(2026, 0, 5, 0, 30).getTime(), "2026-01-05"],
+]) {
+  assert.equal(formattedRows(value)[0].blocks[0].inline[0].text, expected, String(value));
+}
+assert.deepEqual(formattedRows("2026-12-15")[1].blocks[0].items.map(item => item.inline[0].text),
+  ["first", "second", "third"]);
+
+// Audience checks run before Mermaid drawing and Markdown rendering.
+const markerDoc = docNote("- [[id:a]]", "profiles: " + JSON.stringify(profiles) + "\nprofile: guest\n");
+const markerBuild = (body, profile = "guest") => documentModel(markerDoc, [
+  { ...published, content: "---\naudience: public\n---\n" + body },
+  { ...restricted, title: "CANARY_LINK" },
+], { profile });
+const markerText = [
+  "## Spaced { audience: internal }", "CANARY_SPACED",
+  "## Caps {Audience: internal}", "CANARY_CAPS",
+  "## Shared", "- CANARY_PARENT {audience: internal}", "",
+  "  - CANARY_NESTED_CHILD", "    - CANARY_GRANDCHILD", "- Visible sibling",
+  "1. CANARY_ORDERED { AUDIENCE : internal }", "\tNested CANARY_TAB", "2. Visible numbered",
+  "```mermaid", "A[[CANARY_LINK]] --> B[CANARY_MERMAID](id:b)", "```",
+  "~~~", "[[CANARY_LINK|CANARY_CODE]] [CANARY_ID](id:b) (id:b)", "~~~",
+].join("\n");
+const publicMarkers = markerBuild(markerText), internalMarkers = markerBuild(markerText, "staff");
+assert.ok(publicMarkers.model && internalMarkers.model);
+for (const token of markerText.match(/CANARY_\w+/g)) {
+  assert.ok(!JSON.stringify(publicMarkers.model).includes(token), token);
+  assert.ok(JSON.stringify(internalMarkers.model).includes(token), token);
+}
+assert.match(JSON.stringify(publicMarkers.model), /Visible sibling.*Visible numbered/);
+assert.doesNotMatch(JSON.stringify(publicMarkers.model), /audience|id:b/i);
+assert.match(JSON.stringify(internalMarkers.model), /id:b/);
+const filteredCharts = diagramSourcesIn(publicMarkers.model.sections[0].blocks);
+assert.equal(filteredCharts.length, 1);
+assert.doesNotMatch(filteredCharts[0], /CANARY|id:b/);
+assert.ok(publicMarkers.diagnostics.some(d => d.code === "excluded"));
+for (const invalid of ["{audience=internal}", "{audience: }", "{audience: internal} trailing",
+  "{audience: internal} {audience: public}", "{audience: internal", "{bad audience: internal}"]) {
+  const result = markerBuild("## Restricted " + invalid + "\nCANARY_INVALID");
+  assert.equal(result.model, null, invalid);
+  assert.ok(result.diagnostics.some(d => d.code === "syntax" && d.id === "a"));
+}
+console.log("Audience markers and fenced links passed.");
+
+// Ordinary audience examples are content, including code on a structural line.
+const unprofiledMarkers = body => documentModel(docNote("- [[id:a]]"), [{ ...seed, content: body }]);
+for (const build of [markerBuild, unprofiledMarkers]) {
+  for (const [body, expected] of [
+    ['```json\n{"audience": "api://orders", "scope": "read"}\n```', "api://orders"],
+    ["Set the `{audience}` parameter.", "{audience}"],
+    ["Replace the {audience} placeholder.", "{audience}"],
+    ["## Use `{audience: internal}`", "{audience: internal}"],
+    ["- Example `{audience}`", "{audience}"],
+    ["~~~\n## Example {audience=internal}\n~~~", "{audience=internal}"],
+  ]) {
+    const result = build(body);
+    assert.ok(result.model && JSON.stringify(result.model).includes(expected), body);
+  }
+}
+assert.ok(unprofiledMarkers("## Example {audience=internal}").model);
+assert.doesNotMatch(JSON.stringify(unprofiledMarkers("## Example {audience: internal}").model), /audience/);
+const filteredLabel = markerBuild('```mermaid\nflowchart TD\na["[[CANARY_LINK]]"] --> b["Public box"]\n```');
+assert.doesNotMatch(JSON.stringify(filteredLabel.model), /CANARY/);
+const [chartSource] = diagramSourcesIn(filteredLabel.model.sections[0].blocks);
+assert.match(chartSource, /a\["\(omitted\)"\]/);
+// Mermaid initialises DOMPurify at import time.
+const { JSDOM } = await import("jsdom");
+const chartDom = new JSDOM("");
+try {
+  globalThis.window = chartDom.window;
+  globalThis.document = chartDom.window.document;
+  const { default: mermaid } = await import("mermaid");
+  assert.ok(await mermaid.parse(chartSource));
+} finally {
+  chartDom.window.close();
+  delete globalThis.window;
+  delete globalThis.document;
+}
+console.log("Audience examples and filtered Mermaid syntax passed.");
+
+for (const [body, line] of [
+  ["Rotate the keys nightly CANARY {audience: internal}", 4],
+  ["> ## Ops {audience: internal}\n> CANARY", 4],
+  ["> - CANARY step {audience: internal}", 4],
+  ["| Host | Note |\n| --- | --- |\n| a | CANARY {audience: internal} |", 6],
+  ["Ops {audience: internal}\n===\nCANARY", 4],
+  ["First\nCANARY { AUDIENCE = internal } draft", 5],
+  ["## Ops {audiance: internal}\nCANARY", 4],
+  ["![Map](media/map.png) CANARY {audience: internal}", 4],
+]) {
+  const result = markerBuild(body);
+  assert.equal(result.blocked, true, body);
+  assert.equal(result.model, null);
+  assert.ok(result.diagnostics.some(d => d.code === "syntax" && d.id === published.id &&
+    d.title === published.title && d.line === line), body);
+}
+assert.ok(markerBuild("The audience is public.\nUse {audience}\nExample `{audience: internal}`").model);
+assert.doesNotMatch(JSON.stringify(markerBuild("## Example `x` {audience: internal}\nCANARY").model), /CANARY/);
+console.log("Misplaced audience directives blocked with source lines.");
+
+for (const line of ["Set the {audience} parameter", "## The {audience} field",
+  "- Fill {audience} placeholder", "Schedule {audit: quarterly}", "Plays {audio: on} at start",
+  "Replace {audience} with yours.", "Set the {audience} parameter.",
+  "{auditor: team}", "{audition: tomorrow}"]) {
+  const result = markerBuild(line);
+  assert.ok(result.model && JSON.stringify(result.model).includes(line.replace(/^(## |- )/, "")), line);
+}
+assert.ok(markerBuild("{audience} INTERNAL").blocked, "label in another profile, ignoring case");
+assert.ok(markerBuild("{audience} Public").blocked, "label in the active profile, ignoring case");
+assert.ok(markerBuild("{audience} private").model, "unknown final word is prose");
+for (const typo of ["{audiences: internal}", "{audienc = internal}", "{audience}{internal}",
+  "{{audience}: internal}", "{audience} internal", "{audiance: internal}"]) {
+  const result = markerBuild("## Ops " + typo + "\nCANARY");
+  assert.equal(result.model, null, typo);
+  assert.ok(result.diagnostics.some(d => d.code === "syntax" && d.line === 4 &&
+    d.title === published.title && d.detail.includes("{audience: label}")), typo);
+}
+const mismatch = markerBuild("## Ops {audience: Internal}\nCANARY");
+assert.doesNotMatch(JSON.stringify(mismatch.model), /CANARY/);
+assert.match(mismatch.diagnostics[0].detail, /internal instead of Internal/);
+assert.ok(markerBuild("## Ops {audience}\nUse `{audiences: x}`").model);
+const prefaced = documentModel(docNote("- Intro {unnumbered}\n  - About\n    - [[id:a]]\n- Skip {hidden}\n- Main"), [seed]);
+assert.deepEqual(prefaced.model.toc, ["Intro", "About", "Renamed", "1 Main"]);
+assert.equal(prefaced.diagnostics[0].severity, "info");
+const opted = documentModel(docNote("- Intro {unnumbered}\n  - Start {numbered}\n    - Details\n  - End\n- Main"), []);
+assert.deepEqual(opted.model.toc, ["Intro", "1 Start", "1.1 Details", "End", "2 Main"]);
+const frontParts = settings => documentModel(docNote("- Main", 'history: [{"version":"A"}]\n' + settings + "\n"), []).model;
+assert.deepEqual(frontParts("historyInContents: false").toc, ["1 Main"]);
+assert.deepEqual(frontParts('parts: ["body","history"]').toc, ["1 Main", "Change history"]);
+assert.deepEqual(frontParts('parts: ["body"]').parts, ["body"]);
+assert.deepEqual(frontParts('parts: ["contents","body"]').toc, ["1 Main"]);
+console.log("Audience typos, inherited numbering and document parts passed.");
+
+// Read-only editor round trip. Only the test fixture simulates a paste.
+import { settingsCatalog, settingsDraft, validateSettings, settingsApplied } from "./main.js";
+{
+const gridSource = { id: "grid", title: "Grid", content:
+  '---\nreportit: template\nlayouts: {"job":{"type":"keyValue","rows":[{"label":"Cloud","from":"body"}]}}\n---' };
+const atlasSource = { id: "atlas", title: "Atlas", content:
+  '---\nreportit: document\ntemplate: Grid\nprofiles: {"guest":{"allow":["public"],"unknown":"block"}}\nprofile: guest\n---\n- [[Cirrus]]' };
+const cirrus = { id: "sky", title: "Cirrus", props: '{"height":100}', content:
+  "---\nkind: job\naudience: public\n---\n## Ice\nCrystals\n~~~\n## Ignored\n~~~" };
+const settingsPool = [gridSource, atlasSource, cirrus, restricted, sharedChain];
+const catalog = settingsCatalog(settingsPool);
+assert.deepEqual([...catalog.labels], ["public", "internal"]);
+assert.deepEqual(catalog.targets.map(o => o.key), ["layouts", "profiles"]);
+assert.deepEqual([...catalog.kinds.get("job")], ["title", "body", "props.height", "props.kind", "props.audience", "section.Ice"]);
+assert.ok(!catalog.kinds.get("chain").has("props.height"));
+const grid = settingsDraft(gridSource, "layouts");
+const guestForm = settingsDraft(atlasSource, "profiles");
+const checkDraft = value => validateSettings(value, catalog);
+const simulatePaste = (note, draft) => {
+  const { line, errors } = checkDraft(draft);
+  assert.equal(errors.size, 0);
+  assert.ok(!settingsApplied(note, draft.key, line));
+  const applied = { ...note, content: note.content.replace(/^.*: \{.*$/m, () => line) };
+  assert.ok(settingsApplied(applied, draft.key, line));
+  const reloaded = settingsDraft(applied, draft.key);
+  assert.deepEqual(reloaded.entries, draft.entries);
+  assert.equal(reloaded.active, draft.active);
+  assert.equal(checkDraft(reloaded).line, line);
+  assert.equal(settingsApplied({ ...applied, content: applied.content.replace(line, line + "\n" + line) }, draft.key, line), false);
+  assert.equal(settingsApplied(null, draft.key, line), false);
+  return applied;
+};
+const gridEdit = structuredClone(grid);
+gridEdit.entries[0].value.rows[0].label = "Details";
+gridEdit.entries[0].value.rows.unshift({ label: "Ice", from: "section.Ice", optional: true, format: "list" });
+const pastedGrid = simulatePaste(gridSource, gridEdit);
+const profileEdit = structuredClone(guestForm);
+profileEdit.entries[0].value.allow.push("internal");
+profileEdit.entries[0].value.omitted = "drop";
+const pastedAtlas = simulatePaste(atlasSource, profileEdit);
+const editedModel = documentModel(pastedAtlas, [pastedGrid, cirrus]);
+assert.deepEqual(editedModel.diagnostics, []);
+assert.deepEqual(editedModel.model.sections[0].blocks[0].rows.map(row => row.label), ["Ice", "Details"]);
+assert.deepEqual(settingsDraft(gridSource, "layouts"), grid);
+assert.deepEqual(settingsDraft(atlasSource, "profiles"), guestForm);
+const invalidDraft = (original, path, change) => {
+  const draft = structuredClone(original);
+  change(draft.entries[0].value, draft.entries);
+  const { line, errors } = checkDraft(draft);
+  assert.ok(errors.has(path), path);
+  assert.equal(line, "");
+};
+invalidDraft(grid, "entries", (_, entries) => entries.pop());
+invalidDraft(grid, "0.name", (_, entries) => entries[0].name = "absent");
+invalidDraft(grid, "0.name", (_, entries) => entries.push(entries[0]));
+invalidDraft(grid, "0.type", value => value.type = "html");
+for (const width of ["", "abc", 9, 91, "1e1", null]) invalidDraft(grid, "0.width", value => value.width = width);
+invalidDraft(grid, "0.rows", value => value.rows = []);
+invalidDraft(grid, "0.diagram", value => value.diagram = "true");
+for (const [key, value] of [["from", "props.absent"], ["from", "section.Ignored"], ["from", "bad.path"],
+  ["format", "raw"], ["optional", "yes"], ["label", "   "]]) {
+  invalidDraft(grid, "0.rows.0." + key, layout => layout.rows[0][key] = value);
+}
+invalidDraft(guestForm, "0.name", (_, entries) => entries[0].name = "");
+invalidDraft(guestForm, "active", (_, entries) => entries[0].name = "other");
+invalidDraft(guestForm, "0.unknown", value => value.unknown = "allow");
+invalidDraft(guestForm, "0.omitted", value => value.omitted = "hide");
+for (const labels of [[], ["public", "public"], ["unknown"]]) invalidDraft(guestForm, "0.allow", value => value.allow = labels);
+for (const raw of ["{", "[]", '{"job":{"rows":[]},"job":{"rows":[]}}', '{"job":{"rows":[],"rows":[]}}', '{"job":{"rows":[],"extra":1}}', '{"job":{"rows":[null]}}']) {
+  assert.ok(settingsDraft({ ...gridSource, content: "---\nreportit: template\nlayouts: " + raw + "\n---" }, "layouts").error);
+}
+assert.ok(settingsDraft(atlasSource, "layouts").error);
+assert.ok(settingsDraft({ ...atlasSource, content: atlasSource.content.replace("profiles:", "profiles: {}\nprofiles:") }, "profiles").error);
+assert.ok(settingsDraft({ ...atlasSource, content: atlasSource.content.replace('["public"]', '"public"') }, "profiles").error);
+assert.equal(settingsApplied(gridSource, "layouts", ""), false);
+const newDocSettings = settingsDraft(docNote("- Intro"), "profiles");
+assert.ok(checkDraft(newDocSettings).errors.has("entries"));
+for (const width of [10, 90, 16, 20]) {
+  const draft = structuredClone(grid);
+  draft.entries[0].value.width = String(width);
+  assert.ok(checkDraft(draft).line.includes('"width":' + width));
+}
+assert.ok(source.slice(source.indexOf("function settingsEditor(")).includes("context.ui.mountSelect("));
+console.log("Read-only settings forms, validation and paste checks passed.");
+}
+
+{
+  const open = { id: "open", title: "Open", content: [
+    "---", "audience: public", 'assets: {"media/x.png":"confidential"}', "---",
+    "## Ops { Audience : internal }", "- Task {audience: team}",
+    "![Sky](media/y.png) {audience: images}", "1. Day {audience: team}",
+    "~~~", "## Example {audience: fenced}", "~~~", "## Example `{audience: inline}`",
+    "Prose {audience: misplaced}", "## Invalid {audience: a} {audience: b}",
+  ].join("\n") };
+  const labels = settingsCatalog([open]);
+  assert.deepEqual([...labels.labels].sort(), ["confidential", "images", "internal", "public", "team"]);
+  const line = 'profiles: {"guest":{"allow":["public"]},"staff":{"allow":["internal","confidential","legacy"]}}';
+  const draft = settingsDraft(docNote("- [[Open]]", line + "\nprofile: guest\n"), "profiles");
+  assert.equal(validateSettings(draft, labels).line, line);
+  assert.ok(draft.savedLabels.has("legacy") && !labels.labels.has("legacy"));
+  draft.entries[0].value.allow.push("team", "images");
+  assert.deepEqual(validateSettings(draft, labels).errors, new Map());
+  draft.entries[1].value.allow.pop();
+  assert.ok(draft.savedLabels.has("legacy"));
+  assert.ok(!validateSettings(draft, labels).line.includes("legacy"));
+  for (const key of ["audince", "audeince", "adience", "audinces", "auXXence"]) {
+    for (const delimiter of [":", "="]) {
+      const bad = markerBuild("## CANARY {" + key + delimiter + " InTeRnAl}");
+      assert.equal(bad.model, null, key);
+      assert.ok(bad.diagnostics.some(d => d.code === "syntax" && d.line === 4));
+      const text = "{" + key + delimiter + " unrelated}";
+      assert.ok(JSON.stringify(markerBuild("## Example " + text).model).includes(text));
+    }
+  }
+  assert.ok(markerBuild("## Sample {auXXXnce: internal}").model);
+  assert.ok(markerBuild("## Example `{adience: internal}`\n~~~\n{audince: internal}\n~~~").model);
+  console.log("Profile label sources, saved labels and audience spelling checks passed.");
+}
