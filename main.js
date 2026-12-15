@@ -5,7 +5,7 @@
  * The plugin never edits a source object. It reads their titles and `content`
  * (markdown), lays them out as a coherent document — cover, table of contents,
  * one section per object, consistent typography — and prints it. Output is a
- * PDF via `window.print()`; nothing is written back to the workspace.
+ * PDF via `window.print()`. Source notes are read-only.
  *
  * Split:
  *   - PURE FUNCTIONS operate on a plain-object AST and are exported by name so
@@ -175,6 +175,16 @@ function nodeToMarkdown(node, listCtx = null, indexInList = 0) {
   const attrs = node.attrs ?? {};
   switch (node.type) {
     case "text": return inlineFromNode(node);
+    case "table": {
+      const rows = (node.content ?? []).filter(row => row.type === "tableRow");
+      if (!rows.length) return "";
+      const lines = rows.map(row => nodeToMarkdown(row));
+      lines.splice(1, 0, "| " + (rows[0].content ?? []).map(() => "---").join(" | ") + " |");
+      return lines.join("\n");
+    }
+    case "tableRow":
+      return "| " + (node.content ?? []).map(cell => nodeToMarkdown(cell).trim()
+        .replace(/\r?\n/g, " ").replace(/\|/g, "\\|")).join(" | ") + " |";
     case "paragraph": {
       const text = inlineChildren(node);
       if (attrs.notibleLayout === "literal") return text.replace(/[!-/:-@\[-`{-~]/gu, "\\$&");
@@ -468,6 +478,7 @@ export function reportModel({ title, description, dateText, sections, footer, co
   const list = Array.isArray(sections) ? sections : [];
   const normalized = list.map((s) => ({
     title: String(s.title ?? "").trim() || t("Untitled"),
+    ...(s.depth ? {depth:s.depth} : {}),
     type: String(s.type ?? ""),
     blocks: Array.isArray(s.blocks) ? s.blocks : [],
     properties: (Array.isArray(s.properties) ? s.properties : [])
@@ -612,6 +623,8 @@ function renderBlocks(blocks, dataUris) {
     } else if (block.kind === "table") {
       const row = (cells, tag) => el("tr", {}, cells.map((inline, c) => {
         const cell = el(tag, {}, [renderInline(inline)]);
+        // Only oversized tokens may shrink below the width of a word.
+        if (/\S{24}/u.test(cell.textContent)) cell.classList.add("rp-token");
         if (block.align?.[c] && block.align[c] !== "left") cell.style.textAlign = block.align[c];
         return cell;
       }));
@@ -864,6 +877,14 @@ async function renderReport(model, dataUris, measurementHost) {
               if (!place(block)) newPage("case").append(block);
             }
           } else if (block.tagName === "TABLE" && block.tBodies[0]?.rows.length) {
+            if (part === "history") block.classList.add("rp-history");
+            // If even the minimum widths exceed the sheet, allow emergency
+            // wrapping for this table and all its continuation fragments.
+            if (!block.classList.contains("rp-fields")) {
+              content.append(block);
+              if (block.offsetWidth > content.clientWidth + 1) block.classList.add("rp-tight");
+              block.remove();
+            }
             // Row by row; a table that runs onto the next sheet repeats its header there.
             const fresh = () => el("table", { className: block.className }, [block.tHead.cloneNode(true), document.createElement("tbody")]);
             let table = null;
@@ -1628,11 +1649,27 @@ function mountSurface(context, { container }) {
     preview.addEventListener("auxclick", activateLink);
     const printBtn = el("button", { type: "button", className: "reportit-print", textContent: t("Print / Save as PDF") });
     const editBtn = el("button", { type: "button", className: "reportit-edit", textContent: t("Edit selection") });
+    const outline = el("nav", { className: "ri-outline", ariaLabel: t("Document outline") });
+    const expand = el("button", {type:"button", className:"reportit-chip"});
+    const pages = el("div", {className:"ri-pages"}, [outline, preview]);
     const previewWrap = el("div", { className: "reportit-preview-wrap", hidden: true }, [
-      el("div", { className: "reportit-preview-bar" }, [printBtn, editBtn]),
+      el("div", { className: "reportit-preview-bar" }, [printBtn, editBtn, expand]),
       el("p", { className: "rp-note reportit-preview-note" }),
-      preview,
+      pages,
     ]);
+    function showOutline(visible) {
+      outline.hidden = !visible;
+      expand.textContent = visible ? t("Full width") : t("Show outline");
+      expand.setAttribute("aria-expanded", String(visible));
+    }
+    expand.onclick = () => showOutline(outline.hidden);
+    const fit = new ResizeObserver(() => {
+      if (preview.clientWidth && documentMode) {
+        preview.style.setProperty("--ri-zoom", String((preview.clientWidth - 26) / (210 * 96 / 25.4)));
+      }
+    });
+    fit.observe(preview);
+    mountedControls.push({dispose: () => fit.disconnect()});
     shell.append(previewWrap);
 
     const documents = documentPanel(context, pool);
@@ -1699,7 +1736,7 @@ function mountSurface(context, { container }) {
       if (documentMode) {
         const fresh = await context.data.objects.query({ limit: 5000 });
         if (disposed) return;
-        documentResult = documents.build(fresh, coverLogos);
+        documentResult = await documents.build(fresh, coverLogos);
         if (!documentResult?.model) { status.textContent = ""; return; }
       }
       const asTable = taskTable.checked ? selectedIds.filter((id) => ["task", "issue"].includes(byId.get(id)?.type)) : [];
@@ -1760,7 +1797,20 @@ function mountSurface(context, { container }) {
       }
 
       printTitle = model.cover.title;
-      if (documentMode) preview.before(documents.diagnostics);
+      preview.style.removeProperty("--ri-zoom");
+      outline.replaceChildren();
+      if (documentMode) {
+        outline.append(el("h3", {className:"reportit-col-head", textContent:t("Document outline")}));
+        model.sections.forEach((section, index) => {
+          const jump = el("button", {type:"button", className:"reportit-chip", textContent:section.title,
+            onclick: () => preview.querySelector("#rp-section-" + index)?.scrollIntoView({block:"start"})});
+          jump.style.marginInlineStart = Math.min(6, (section.depth || 1) - 1) * 12 + "px";
+          outline.append(jump);
+        });
+      }
+      expand.hidden = !documentMode || !model.sections.length;
+      showOutline(!expand.hidden && shell.clientWidth >= 820);
+      if (documentMode) pages.before(documents.diagnostics);
       tabs.hidden = documents.panel.hidden = builder.hidden = true;
       previewWrap.hidden = false;
       status.textContent = "";
@@ -1823,6 +1873,23 @@ const styles = `
 .reportit-shell { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .rp-note { margin: 0; color: var(--notible-muted); font-size: 12px; line-height: 1.5; }
 
+.ri-docs.reportit-builder { grid-template-columns: minmax(210px, 1fr) minmax(260px, 1.35fr) minmax(200px, 1fr); gap: 16px; }
+.ri-docs .ri-scroll { max-height: 53vh; overflow: auto; padding: 3px; }
+.ri-docs .ri-note, .ri-docs .ri-entry { border: 1px solid var(--notible-border); padding: 9px; border-radius: 9px; cursor: grab; touch-action: none; overflow-wrap: anywhere; }
+.ri-docs .ri-note > .reportit-col, .ri-docs input { flex: 1; min-width: 0; }
+.ri-docs .ri-note:hover, .ri-docs .ri-entry:hover { background: var(--notible-surface); }
+.ri-docs [aria-grabbed=true] { opacity: .6; }
+.ri-docs [data-excluded=yes] { opacity: .52; }
+.ri-docs [data-empty=yes] { color: var(--notible-warning); border-color: currentColor; }
+.ri-docs .ri-sample { overflow: auto; max-height: 230px; padding: 8px; overflow-wrap: anywhere; }
+.ri-docs .ri-sample table { color: inherit; }
+.ri-docs .ri-sample img { max-width: 100%; }
+.ri-docs [data-over=yes] { box-shadow: inset 0 3px var(--notible-accent); }
+.ri-docs [data-missing=yes], .ri-docs [data-missing=yes] .rp-note { color: var(--notible-danger); border-color: currentColor; }
+.ri-docs details summary { cursor: pointer; font-size: 12px; }
+.ri-docs .reportit-chip { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 1050px) { .ri-docs.reportit-builder { grid-template-columns: minmax(0,1fr) minmax(0,1fr); } }
+@media (max-width: 680px) { .ri-docs.reportit-builder { grid-template-columns: minmax(0,1fr); } }
 .reportit-builder { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; align-items: start; min-height: 0; }
 @media (max-width: 900px) { .reportit-builder { grid-template-columns: 1fr; } }
 .reportit-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
@@ -1890,7 +1957,13 @@ const styles = `
 .reportit-logo-status { font-size: 11px; color: var(--notible-muted); }
 .reportit-logo-preview { max-height: 26px; max-width: 90px; object-fit: contain; border: 1px solid var(--notible-border-subtle, var(--notible-border)); border-radius: 4px; }
 .reportit-preview-wrap { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.reportit-preview-bar { display: flex; gap: 10px; align-items: center; }
+.reportit-preview-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.ri-pages { display: flex; min-width: 0; gap: 14px; }
+.ri-pages .reportit-preview { flex: 1; min-width: 0; }
+.ri-pages .rp-doc { zoom: var(--ri-zoom, 1); }
+.ri-outline { flex: 0 0 min(28%, 300px); max-height: 72vh; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.ri-outline .reportit-chip { text-align: left; white-space: normal; overflow-wrap: anywhere; flex-shrink: 0; }
+.ri-docs:has(.reportit-generate[hidden]) .reportit-document-options { display: none; }
 /* No card here — the report sheet floats on the workspace background like the
    rest of the plugin chrome. Padding is just breathing room around the sheet. */
 .reportit-preview { padding: 12px; background: var(--notible-hover); overflow: auto; max-height: 72vh; }
@@ -1946,6 +2019,10 @@ const styles = `
 .rp-fields td > :last-child { margin-bottom: 0; }
 .rp-table { width: 100%; border-collapse: collapse; margin: 0 0 12px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 9.5pt; }
 .rp-table th, .rp-table td { padding: 5px 8px; text-align: left; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid #e2e2e2; }
+/* break-word preserves the min-content width of short labels in auto layout. */
+.rp-table:not(.rp-fields,.rp-tight) > :is(thead,tbody) > tr > :is(td,th):not(.rp-token) { overflow-wrap: break-word; word-break: normal; }
+/* Reserve intact metadata before distributing remaining space to comments. */
+.rp-history:not(.rp-tight) > :is(thead,tbody) > tr > :nth-child(-n+3):not(.rp-token) { white-space: nowrap; }
 .rp-table th { font-weight: 600; border-bottom: 1.5px solid #999; }
 .rp-img { display: block; max-width: 100%; max-height: 240mm; width: auto; height: auto; object-fit: contain; margin: 6px 0 12px; }
 .rp-diagram { display: block; margin: 6px auto 12px; max-width: 100%; max-height: 230mm; height: auto; object-fit: contain; }
@@ -1980,11 +2057,11 @@ export default {
   manifest: {
     id: "notible.reportit",
     name: "ReportIt",
-    version: "0.3.2",
-    apiVersion: "1.30",
-    description: "Turn chosen notes, tasks and issues into one tidy PDF report with a cover, contents and page numbers. Your notes stay as they are.",
+    version: "0.8.2",
+    apiVersion: "1.31",
+    description: "Create a quick PDF report or build a reusable document from notes, templates and reader profiles.",
     author: "Notible",
-    permissions: ["data.read", "media.read", "workspace.ui"],
+    permissions: ["data.read", "media.read", "pluginData", "workspace.ui"],
   },
 
   onload(context) {
@@ -2145,6 +2222,18 @@ function* sectionLines(body) {
   }
 }
 
+// Profile rules, saved template paths and wiki anchors must agree even
+// when notes use different Unicode compositions or incidental spacing.
+function headingKey(name) {
+  return String(name).normalize("NFKC").replace(/\s+/gu, " ").trim()
+    .replace(/\s*:$/u, "").toLowerCase();
+}
+
+function hiddenHeading(rules, name) {
+  const key = headingKey(name);
+  return rules?.some(rule => rule.type === "heading" && headingKey(rule.name) === key);
+}
+
 function sectionValue(body, heading) {
   const lines = [];
   let depth = 0;
@@ -2178,7 +2267,7 @@ function mappedBlocks(node, layout, issue) {
     let value = path.startsWith("section.") ? sectionValue(note.body, path.slice(8))
       : path.startsWith("props.") ? note.fields[path.slice(6)] : note[path];
     if (value == null || !String(value).trim()) {
-      if (!row.optional) issue("field", node, path);
+      if (!row.optional) issue("field", node, path, row.label);
       continue;
     }
     if (format === "date") {
@@ -2202,9 +2291,10 @@ function mappedBlocks(node, layout, issue) {
 }
 
 export function documentSections(root, notes, options = {}) {
-  const tree = documentTree(root, notes, true), resolve = documentIndex(notes);
+  const tree = options.tree ?? documentTree(root, notes, true), resolve = documentIndex(notes);
   const fields = tree.source.fields, diagnostics = [...tree.diagnostics];
-  const issue = (code, node, detail = "") => diagnostics.push({
+  const issue = (code, node, detail = "", row) => diagnostics.push({
+    ...(row ? {row} : {}),
     code, severity: code === "hidden" ? "info" : "warning", id: node?.note?.id ?? root.id, title: node?.title ?? root.title, detail, line: node?.line,
   });
   const profileName = options.profile ?? fields.profile;
@@ -2213,7 +2303,7 @@ export function documentSections(root, notes, options = {}) {
   let blocked = false;
   const stop = (...args) => { blocked = true; issue(...args); };
   if (tree.source.errors.length) stop("syntax", null, tree.source.errors.join(", "));
-  if ((profileName || fields.profiles) && (!Array.isArray(profile?.allow) ||
+  if ((profileName || (!options.tree && fields.profiles)) && (!Array.isArray(profile?.allow) ||
       !profile.allow.every(label => typeof label === "string"))) stop("profile", null, profileName);
   if (blocked) return { tree, sections: [], diagnostics, blocked };
   const knownLabels = Object.values(fields.profiles ?? {}).flatMap(p => Array.isArray(p?.allow) ? p.allow : [])
@@ -2228,6 +2318,8 @@ export function documentSections(root, notes, options = {}) {
   const allowed = (source, node) => {
     if (source.errors.length) { stop("syntax", node, source.errors.join(", ")); return false; }
     if (!profile) return true;
+    if (profile.rules?.some(rule => matchesProperty(source,rule))) return false;
+    if (profile.rules && !profile.legacy) return true;
     const label = source.fields.audience;
     if (!label && profile.unknown === "block") { stop("unlabelled", node); return false; }
     if (label && !profile.allow.includes(label)) { issue("excluded", node, exclusion(label)); return false; }
@@ -2236,7 +2328,7 @@ export function documentSections(root, notes, options = {}) {
   const template = fields.template && resolve(String(fields.template));
   if (fields.template && template?.fields?.reportit !== "template") stop(template?.error || "template", null, fields.template);
   if (template?.errors?.length) stop("syntax", { note: template, title: template.title }, template.errors.join(", "));
-  const layouts = template?.fields?.layouts ?? {};
+  const layouts = options.tree?.layouts ?? template?.fields?.layouts ?? {};
   const items = [];
   function visit(parent, prefix = "", counter = { value: 0 }, depth = 1, inherited = false) {
     for (const node of parent.children) {
@@ -2259,16 +2351,19 @@ export function documentSections(root, notes, options = {}) {
       node.depth = depth;
       const unnumbered = node.unnumbered || (inherited && !node.numbered);
       node.number = unnumbered ? "" : prefix + ++counter.value;
+      options.numbers?.set(node.id, node.number);
       items.push(node);
       if (node.number) visit(node, node.number + ".", undefined, depth + 1);
-      else visit(node, prefix, counter, depth + 1, inherited || !node.note);
+      else visit(node, prefix, counter, depth + 1, inherited || node.chapter || !node.note);
     }
   }
   visit(tree);
+  if (options.outlineOnly) return {tree, diagnostics, blocked, sections: []};
   const first = new Map();
   items.forEach((node, i) => {
     if (node.note && !node.ref && !first.has(node.note.id)) first.set(node.note.id, i);
   });
+  const visible = new Set(items);
   const sections = items.map(node => {
     const { note, title, number } = node;
     let blocks = [];
@@ -2279,11 +2374,26 @@ export function documentSections(root, notes, options = {}) {
     } else if (note) {
       const kind = note.fields.kind ?? note.type;
       const layout = Object.hasOwn(layouts, kind) ? layouts[kind] : null;
-      blocks = mappedBlocks(node, layout, issue);
+      const filtered = layout && profile?.rules ? {...layout,rows:layout.rows.filter(row =>
+        !(row.from?.startsWith("section.") && hiddenHeading(profile.rules, row.from.slice(8))) &&
+        !profile.rules.some(rule => rule.type === "row" && rule.kind === kind && rule.id === row.id))} : layout;
+      blocks = mappedBlocks(node, filtered, issue);
       if (node.diagram || layout?.diagram === true) {
         const diagram = chainDiagram(node, resolve, allowed, profile, issue);
         if (diagram) blocks.push(diagram);
       }
+    }
+    if (node.chain) {
+      const jobs = [];
+      function collect(parent) {
+        for (const child of parent.children) {
+          if (child.chapter || !visible.has(child)) continue;
+          if (isJob(child.note)) jobs.push(child.title);
+          collect(child);
+        }
+      }
+      collect(node);
+      if (jobs.length) blocks.push({kind:"code",lang:"mermaid",text:jobDiagram(jobs)});
     }
     return { title, number, depth: node.depth, blocks };
   });
@@ -2382,7 +2492,7 @@ function invalidAudienceMarker(rest, foldedLabels) {
 
 // Remove excluded text before parsing Markdown, including local link labels and image alt text.
 function audienceSource(source, profile, foldedLabels, resolve, allowed, report) {
-  const permitted = label => !profile || profile.allow.includes(label);
+  const permitted = label => !profile || (profile.rules && !profile.legacy) || profile.allow.includes(label);
   const clean = (text, firstLine) => {
     let skipHeading = 0, skipIndent = null;
     const output = [];
@@ -2398,6 +2508,10 @@ function audienceSource(source, profile, foldedLabels, resolve, allowed, report)
       if (skipIndent !== null) continue;
       if (heading && heading[1].length <= skipHeading) skipHeading = 0;
       if (skipHeading) continue;
+      if (heading && hiddenHeading(profile?.rules, content.slice(heading[0].length))) {
+        skipHeading = heading[1].length;
+        continue;
+      }
       if (label && !permitted(label)) {
         if (heading) skipHeading = heading[1].length;
         if (item) skipIndent = indent;
@@ -2407,6 +2521,27 @@ function audienceSource(source, profile, foldedLabels, resolve, allowed, report)
       let line = content;
       // Keep fenced labels nonempty so Mermaid can still draw the public diagram.
       if (profile) {
+        if (profile.mentions?.some(pattern => pattern.test(line))) {
+          report("mention", lineNumber);
+          continue;
+        }
+        if (profile.rules && /\[\[|\]\(id:/.test(line)) {
+          // A hidden destination invalidates its alias as well. Drop a line
+          // containing malformed local links instead of printing raw markup.
+          let unsafe = false;
+          const rest = line.replace(/\[\[([^\]]+)\]\]|\[[^\]]*\]\((id:[^)]+)\)/g, (_,wiki,id) => {
+            const destination = wiki?.split("|", 1)[0] ?? "";
+            const anchor = destination.indexOf("#");
+            const target = resolve(wiki || id);
+            if (target.error || !allowed(target,{note:target,title:target.title}) ||
+                (anchor >= 0 && hiddenHeading(profile.rules, destination.slice(anchor + 1)))) unsafe = true;
+            return "";
+          });
+          if (unsafe || /\[\[|\]\(id:/.test(rest)) {
+            if (unsafe) report("mention", lineNumber);
+            continue;
+          }
+        }
         const replacement = inCode ? t("(omitted)") : "";
         line = line.replace(/!\[[^\]]*\]\(([^)]+)\)/g, (image, path) => {
           const label = source.fields.assets?.[path];
@@ -2468,103 +2603,772 @@ function chainDiagram(node, resolve, allowed, profile, issue) {
   if (serial) return { kind: "code", lang: "mermaid", text: lines.join("\n") };
 }
 
-function documentPanel(context, pool) {
-  const button = (textContent, className = "reportit-chip") => el("button", { type: "button", className, textContent });
-  const heading = textContent => el("h3", { className: "reportit-col-head", textContent });
-  const search = el("input", { type: "search", className: "reportit-search", placeholder: t("Search titles…"), ariaLabel: t("Document note") });
-  const list = el("div", { className: "reportit-doc-list" });
-  const profiles = el("div", { className: "reportit-bulkrow" });
-  const selection = heading(t("Choose a document note to preview."));
-  const status = el("p", { className: "rp-note", role: "status" });
-  const generate = button(t("Preview document"), "reportit-generate");
-  generate.disabled = true;
-  const diagnostics = el("div", { className: "reportit-col reportit-diagnostics", hidden: true });
-  const help = el("details", { className: "reportit-doc-help" }, [
-    el("summary", { textContent: t("New document") }),
-    el("p", { className: "rp-note", textContent: t("Create three notes with the titles below. Copy each example into its note. Settings go between the two --- lines. Pick links with [[. They keep working after a rename.") }),
-  ]);
-  for (const [title, textContent] of [
-  [
-    "Atlas",
-    "---\nreportit: document\ntemplate: Grid\nprofiles: {\"guest\":{\"allow\":[\"public\"],\"unknown\":\"block\"}}\nprofile: guest\n---\n- Sky\n  - [[Cirrus]]\n  - [[Cirrus]] {ref}"
-  ],
-  [
-    "Grid",
-    "---\nreportit: template\nlayouts: {\"job\":{\"type\":\"keyValue\",\"rows\":[{\"label\":\"Cloud\",\"from\":\"body\"}]}}\n---"
-  ],
-  [
-    "Cirrus",
-    "---\nkind: job\naudience: public\n---\nIce crystals."
-  ]
-]) {
-    help.append(heading(title), el("pre", { textContent }));
+// A placement owns its children. The same note can have many independent placements.
+function locate(items, uid) {
+  for (const [index, item] of items.entries()) {
+    if (item.uid === uid) return { items, index, item };
+    const child = locate(item.children, uid);
+    if (child) return { ...child, parent: child.parent ?? item };
   }
-  help.append(el("p", { className: "rp-note", textContent: t("Reopen ReportIt and preview Atlas for guest. Under Sky, the first Cirrus link prints a Cloud row using Grid. The second links back to it.") }));
-  const settings = settingsEditor(context);
-  const panel = el("div", { className: "reportit-builder", hidden: true }, [
-    el("div", { className: "reportit-col" }, [heading(t("Document note")), search, list, help]),
-    el("div", { className: "reportit-col" }, [selection, heading(t("Audience")), profiles, diagnostics, generate, status]),
-    settings.root,
-  ]);
-  let selected, profile, documents;
-  function showList() {
-    documents ??= pool.filter(note => /reportit/i.test(note.content + note.props) && documentSource(note).fields.reportit === "document");
-    list.replaceChildren();
-    for (const note of documents) {
-      if (!note.title.toLowerCase().includes(search.value.trim().toLowerCase())) continue;
-      const choice = button(note.title);
-      choice.title = String(note.id);
-      choice.dataset.on = note.id === selected ? "yes" : "no";
-      choice.onclick = () => {
-        selected = note.id;
-        selection.textContent = note.title;
-        diagnostics.hidden = true;
-        generate.disabled = false;
-        const fields = documentSource(note).fields;
-        profile = fields.profile;
-        profiles.replaceChildren();
-        const keys = Object.keys(fields.profiles ?? {});
-        if (!keys.length) profiles.append(el("span", { className: "rp-note", textContent: t("All readers") }));
-        for (const key of keys) {
-          const chip = button(key);
-          chip.dataset.on = profile === key ? "yes" : "no";
-          chip.onclick = () => {
-            profile = key;
-            diagnostics.hidden = true;
-            for (const other of profiles.children) other.dataset.on = other === chip ? "yes" : "no";
-          };
-          profiles.append(chip);
+}
+
+function movePlacement(tree, uid, action, target) {
+  const found = locate(tree, uid);
+  if (!found) return;
+  const { items, item, index, parent } = found;
+  let dest = items, at;
+  if (action === "indent") {
+    if (!index) return;
+    dest = items[index - 1].children;
+    at = dest.length;
+  } else if (action === "outdent") {
+    if (!parent) return;
+    const owner = locate(tree, parent.uid);
+    dest = owner.items;
+    at = owner.index + 1;
+  } else if (action === "drop") {
+    if (target === uid || locate(item.children, target)) return;
+    const to = locate(tree, target);
+    dest = to?.items ?? tree;
+    at = to?.index ?? tree.length;
+    if (dest === items && at > index) at--;
+  } else {
+    at = index + action;
+    if (at < 0 || at >= items.length) return;
+  }
+  items.splice(index, 1);
+  dest.splice(at, 0, item);
+}
+
+function liveNotes(rows) {
+  return rows.filter(o => !o.trashed && !o.deleted_at && !o.trashed_at && !documentProps(o)?.trashed);
+}
+
+function matchesProperty(source, rule) {
+  if (rule.type !== "property") return false;
+  const value = source.fields[rule.name];
+  return (Array.isArray(value) ? value : [value]).some(v => v != null && String(v) === rule.value);
+}
+function isJob(note) {
+  return ["job","zadanie"].includes(String(note?.fields.kind ?? note?.type).toLowerCase());
+}
+function jobDiagram(titles) {
+  const lines = ["flowchart TD"];
+  titles.forEach((title,i) => {
+    const safe = String(title).replace(/\s+/g," ").replace(/[^\p{L}\p{N} .,_()-]/gu,c=>"#"+c.codePointAt(0)+";");
+    lines.push('  step' + (i+1) + '["' + safe + '"]');
+    if (i) lines.push("  step" + i + " --> step" + (i+1));
+  });
+  return lines.join("\n");
+}
+
+const documentParts = ["cover","contents","history","body"];
+
+export function builderModel(doc, rows, coverLogos, numbers) {
+  const notes = liveNotes(rows);
+  const ids = new Set(notes.map(n => String(n.id)));
+  const diagnostics = [];
+  function convert(item) {
+    if (item.noteId && !ids.has(String(item.noteId))) diagnostics.push({ code: "missing", title: item.label, id: item.noteId });
+    return { id: item.uid, title: item.label, chapter: item.chapter, chain: item.chapter && item.diagram,
+      numbered: item.numbered === true, unnumbered: item.numbered === false, override: item.chapter || item.override, hidden:item.hidden, diagram:item.legacyDiagram, key: item.noteId && "id:" + item.noteId,
+      diagnostics: [], children: item.children.map(convert) };
+  }
+  const root = { id: "", title: doc.title, content: "" };
+  const tree = { source: documentSource(root), diagnostics: [], continuous: doc.flow !== "pages", children: doc.items.map(convert) };
+  const fields = tree.source.fields;
+  fields.history = doc.legacyHistory;
+  fields.historyInContents = doc.historyInContents;
+  fields.depth = doc.depth ?? 12;
+  fields.parts = (doc.order ?? documentParts).filter(p => !doc.omit?.includes(p));
+  fields.subtitle = doc.subtitle;
+  fields.date = doc.date;
+  tree.layouts = doc.layouts;
+  fields.profiles = doc.profiles;
+  fields.profile = doc.profile;
+  const selected = doc.profile && doc.profiles?.[doc.profile];
+  if (selected?.rules) {
+    // Drop literal mentions in prose and hand-written diagrams too. Match
+    // whole titles to avoid treating a short name as part of another word.
+    const hiddenTitles = notes.filter(n => selected.rules.some(rule =>
+      rule.type === "property" && matchesProperty(documentSource(n),rule)))
+      .map(n => n.title?.trim()).filter(Boolean);
+    const mentions = hiddenTitles.map(title=>new RegExp("(?<![\\p{L}\\p{N}_])" +
+      title.replace(/[.*+?^${}()|[\]\\]/g,"\\$&") + "(?![\\p{L}\\p{N}_])","iu"));
+    fields.profiles = {...doc.profiles,[doc.profile]:{...selected,mentions}};
+  }
+  if (numbers) return documentSections(root, notes, {tree, numbers, outlineOnly:true});
+  if (doc.historyId && (fields.parts.includes("history") || (fields.parts.includes("cover") && !doc.version))) {
+    const source = notes.find(n => n.id === doc.historyId);
+    if (!source) diagnostics.push({code:"missing", title:t("Change history")});
+    else {
+      const history = documentSource(source);
+      const active = doc.profile && fields.profiles?.[doc.profile];
+      if (active?.rules?.some(rule => matchesProperty(history,rule))) {
+        return {blocked:true,diagnostics:[{code:"profile",title:t("History hidden by profile")}]};
+      }
+      const safe = active ? audienceSource(history,active,new Set(),documentIndex(notes),
+        target=>!active.rules?.some(rule=>matchesProperty(target,rule)),code=>{
+          if (code === "mention") diagnostics.push({code});
+          else diagnostics.push({code:"profile",title:t("Check history links")});
+        }) : history;
+      const table = renderMarkdown(safe.body).find(b => b.kind === "table");
+      if (history.errors.length || table?.head.length !== 4 || !table.rows.length)
+        diagnostics.push({code:"history",title:t("Use a four-column table with at least one row.")});
+      else fields.history = table.rows.map(cells => {
+        const [version,date,author,comment] = cells.map(cell => cell.map(token => token.text ?? "").join(""));
+        return {version,date,author,comment};
+      });
+    }
+  }
+  fields.version = doc.version || fields.history?.at(-1)?.version;
+  if (diagnostics.some(d=>d.code !== "mention")) return { diagnostics, blocked: true };
+  const result = documentModel(root, notes, { tree, coverLogos });
+  result.diagnostics.push(...diagnostics);
+  return result;
+}
+
+// Import from the experimental note format, resolving links once against
+// the same index as the legacy renderer. Never persist an incomplete import.
+export function importDocument(root, rows) {
+  const notes = liveNotes(rows), tree = documentTree(root,notes);
+  const fields = tree.source.fields, diagnostics = [...tree.diagnostics];
+  const configs = [root];
+  const uid = () => crypto.randomUUID();
+  const fail = (code,detail) => diagnostics.push({code, detail});
+  if (fields.reportit !== "document" || tree.source.errors.length) fail("syntax",tree.source.errors.join(", "));
+  const convert = node => {
+    for (const code of node.diagnostics) diagnostics.push({code,title:node.title,line:node.line});
+    return {uid:uid(),chapter:!node.note,noteId:node.note?.id,label:node.title,
+      override:node.override,hidden:node.hidden,legacyDiagram:node.diagram,
+      numbered:node.unnumbered ? false : node.numbered ? true : undefined,
+      children:node.children.map(convert)};
+  };
+  const doc = {title:fields.title || root.title,items:tree.children.map(convert),subtitle:fields.subtitle,
+    date:fields.date,version:fields.version,depth:Number(fields.depth ?? 12),profile:fields.profile,
+    importId:root.id,legacyHistory:fields.history,flow:fields.flow,historyInContents:fields.historyInContents};
+  if (fields.parts) {
+    if (!Array.isArray(fields.parts) || fields.parts.some(p=>!documentParts.includes(p))) fail("syntax","parts");
+    else {
+      doc.omit=documentParts.filter(p=>!fields.parts.includes(p));
+      doc.order=[...new Set([...fields.parts,...doc.omit])];
+    }
+  }
+  if (fields.template) {
+    const template = documentIndex(notes)(String(fields.template));
+    if (template.error || template.errors?.length || template.fields?.reportit!=="template" || !template.fields.layouts)
+      fail(template.error || "template",fields.template);
+    else {
+      configs.push(notes.find(n=>n.id===template.id));
+      doc.layouts = structuredClone(template.fields.layouts);
+      for (const [kind,layout] of Object.entries(doc.layouts)) {
+        if (layout?.type!=="keyValue" || !Array.isArray(layout.rows)) {fail("layout",kind);continue;}
+        layout.width ??= 20;
+        for (const row of layout.rows) {
+          if (typeof row?.label!=="string" || !mappedPath.test(row.from) || !mappedFormats.includes(row.format ?? "text")) fail("field",kind);
+          else row.id=uid();
         }
-        showList();
-      };
-      list.append(choice);
+      }
     }
-    if (!list.childElementCount) list.append(el("p", { className: "rp-note", textContent: t("No document notes found") }));
   }
-  search.oninput = showList;
-  function build(notes, coverLogos) {
-    const source = notes.find(n => n.id === selected);
-    const result = source && documentSource(source).fields.reportit === "document"
-      ? documentModel(source, notes, { profile, coverLogos })
-      : { diagnostics: [{ code: "missing", title: selection.textContent }] };
-    const messages = {
-      missing: t("Missing note"), ambiguous: t("Ambiguous title"), syntax: t("Invalid syntax"),
-      cycle: t("Document cycle"), depth: t("Maximum depth exceeded"), template: t("Invalid template"),
-      layout: t("Invalid template"), path: t("Invalid field path"), field: t("Missing or invalid field"),
-      reference: t("Missing full placement"), profile: t("Invalid profile"), unlabelled: t("Audience label required"),
-      excluded: t("Excluded by profile"), hidden: t("Info · Hidden placement"), steps: t("Invalid steps"), job: t("Expected a job"),
-    };
-    diagnostics.replaceChildren(heading(t("Diagnostics")));
-    diagnostics.hidden = !result.diagnostics.length;
-    for (const entry of result.diagnostics) {
-      const open = button([messages[entry.code], entry.title, entry.detail, entry.line].filter(Boolean).join(" · "), "reportit-bulk");
-      open.dataset.severity = entry.severity ?? "warning";
-      open.onclick = () => context.ui.openObject(entry.id ?? selected);
-      diagnostics.append(open);
+  if (fields.profiles) {
+    doc.profiles = Object.fromEntries(Object.entries(fields.profiles).map(([name,p])=>{
+      if (!Array.isArray(p?.allow) || !p.allow.every(s=>typeof s==="string")) fail("profile",name);
+      return [name,{...p,name,legacy:true,rules:[]}];
+    }));
+    if (!Object.hasOwn(doc.profiles,doc.profile)) fail("profile",doc.profile);
+  } else if (doc.profile) fail("profile",doc.profile);
+  if (!diagnostics.length) {
+    const result = builderModel(doc,notes);
+    if (!result.model) diagnostics.push(...result.diagnostics);
+    else diagnostics.push(...result.diagnostics.filter(d=>["field","layout","path","steps","job","missing","syntax"].includes(d.code)));
+  }
+  return {doc,configs,diagnostics};
+}
+
+function warningText(d) {
+  const note = d.title || t("Untitled");
+  if (d.code === "field") {
+    const section = d.detail?.startsWith("section.");
+    const values = {note, name:d.detail?.replace(/^(props|section)\./, ""), row:d.row || d.detail};
+    return (section ? t("“{note}” has no “{name}” section (row “{row}”).",values)
+      : t("Check “{name}” in “{note}” (row “{row}”).",values)) + " " + t("If this row can be empty, mark it Optional.");
+  }
+  if (d.code === "missing") return t("Missing note. Restore it or remove the placement before exporting.") + (d.title ? " " + note : "");
+  if (d.code === "history") return d.title;
+  if (d.code === "profile") return d.id == null && d.title ? d.title : t("Check the selected profile.");
+  if (d.code === "layout" || d.code === "path") return t("Check the template and row sources for “{note}”.",{note});
+  if (d.code === "excluded" || d.code === "hidden") return t("“{note}” is excluded from this document.",{note});
+  if (d.code === "syntax") return t("Check the formatting in “{note}”.",{note});
+  return t("Check the links and references in “{note}”.",{note});
+}
+
+const internalField = key => ["schemaApplied","schemaScope"].includes(key);
+
+export function documentPanel(context, pool) {
+  const imported = new Map();
+  const data = context.pluginData;
+  const button = (textContent, onclick, title = textContent) => el("button", {
+    type: "button", className: "reportit-chip", textContent, title, ariaLabel: title, onclick,
+  });
+  const row = (...kids) => el("div", { className: "reportit-bulkrow" }, kids);
+  const toggleButton = (name, value, change) => {
+    const control = button(name + " · " + (value ? t("On") : t("Off")),change,name);
+    control.setAttribute("aria-pressed",String(!!value));
+    control.dataset.on = value ? "yes":"no";
+    return control;
+  };
+  const col = (...kids) => el("div", { className: "reportit-col" }, kids);
+  const label = textContent => el("h3", { className: "reportit-col-head", textContent });
+  const hint = textContent => el("span", { className: "rp-note", textContent });
+  const input = (placeholder, value = "") => el("input", { className: "reportit-title-input", placeholder, ariaLabel: placeholder, value });
+  const status = el("p", { className: "rp-note", role: "status" });
+  const generate = button(t("Preview document"));
+  generate.className = "reportit-generate";
+  const diagnostics = col(), library = col(), editor = col(), options = col(), summary = col();
+  diagnostics.classList.add("reportit-diagnostics");
+  const panel = el("div", { className: "reportit-builder ri-docs", hidden: true },
+    [library, editor, col(summary, options, diagnostics, generate, status)]);
+  const search = input(t("Search titles…"));
+  const filters = new Map(), list = col(), tree = col();
+  list.classList.add("ri-scroll");
+  tree.classList.add("ri-scroll");
+  let notes, lookup, doc, key, version, records, confirming, describe, failed, disposed;
+  const uid = () => crypto.randomUUID();
+  const updateNotes = rows => {
+    pool = rows;
+    lookup = new Map(liveNotes([...(doc?.samples ?? []), ...rows]).map(o => [o.id, o]));
+    notes = [...lookup.values()].filter(o => o.type === "note" && !documentSource(o).fields.reportit);
+  };
+  updateNotes(pool);
+  let pending = Promise.resolve();
+  function write(task) {
+    pending = pending.then(async () => {
+      if (failed) return;
+      status.textContent = t("Saving…");
+      await task();
+      status.textContent = t("Saved");
+    }).catch(error => {
+      failed = true;
+      status.textContent = String(error).includes("conflict") ? t("Changed on another device. Reload or save a copy.") : String(error);
+      generate.disabled = true;
+      editor.inert = library.inert = options.inert = true;
+      status.append(row(button(t("Reload"), () => open(key)), button(t("Save a copy"), () => create(structuredClone(doc)))));
+    });
+    return pending;
+  }
+  function save() {
+    const value = structuredClone(doc);
+    return write(async () => {
+      ({version} = await data.set(key, {schema: 1, doc: value}, {expectedVersion: version}));
+      if (value.importId) imported.set(value.importId,key);
+      records.set(key, value.title);
+    });
+  }
+  async function open(id, initial) {
+    panel.inert = true;
+    try {
+      await pending;
+      const record = id && !initial ? await data.get(id) : null;
+      if (id && !initial && record?.value?.schema !== 1) throw Error(t("Document unavailable"));
+      doc = initial ?? record?.value.doc;
+      updateNotes(pool);
+      version = record?.version ?? 0;
+      key = id;
+      failed = false;
+      editor.inert = library.inert = options.inert = false;
+      confirming = describe = null;
+      diagnostics.replaceChildren();
+      status.replaceChildren();
+      if (initial) await save();
+      render();
+    } catch (e) { status.textContent = String(e); }
+    finally { panel.inert = false; }
+  }
+  const create = value => open("doc:" + uid(), value);
+  async function showList() {
+    if (records) return;
+    try {
+      const entries = await data.list("doc:");
+      records = new Map(await Promise.all(entries.map(async ({key}) => {
+        const saved = (await data.get(key))?.value.doc;
+        if (saved?.importId) imported.set(saved.importId,key);
+        return [key,saved?.title];
+      })));
+      if (!disposed) render();
+    } catch (e) { status.textContent = String(e); }
+  }
+  function add(note, before) {
+    if (describe === "history") { doc.historyId = note.id; describe = null; }
+    else if (describe) {
+      describe.noteId = note.id;
+      describe = null;
+    } else {
+      const to = locate(doc.items, before);
+      (to?.items ?? doc.items).splice(to?.index ?? doc.items.length, 0,
+        { uid: uid(), noteId: note.id, label: note.title, children: [] });
     }
+    changed();
+  }
+  // WebView2 handles native file drops. Use pointer capture for internal moves.
+  function dragFrom(node, payload) {
+    node.onpointerdown = e => {
+      if (e.button || !e.isPrimary || e.target.closest("button,input,summary")) return;
+      e.preventDefault();
+      node.setPointerCapture(e.pointerId);
+      let over;
+      const reset = () => {
+        if (over) delete over.dataset.over;
+        node.onpointermove = node.onpointerup = node.onlostpointercapture = null;
+        node.removeAttribute("aria-grabbed");
+      };
+      node.onlostpointercapture = reset;
+      node.onpointermove = move => {
+        if (Math.hypot(e.clientX - move.clientX, e.clientY - move.clientY) < 5) return;
+        node.setAttribute("aria-grabbed","true");
+        if (over) delete over.dataset.over;
+        over = document.elementFromPoint(move.clientX, move.clientY)?.closest("[data-drop-before]");
+        if (!tree.contains(over)) { over = null; return; }
+        over.dataset.over = "yes";
+        const box = tree.getBoundingClientRect();
+        if (move.clientY < box.top + 28) tree.scrollTop -= 14;
+        if (move.clientY > box.bottom - 28) tree.scrollTop += 14;
+      };
+      node.onpointerup = () => {
+        reset();
+        if (!over) return;
+        const before = over.dataset.dropBefore;
+        if (payload.note) add(payload.note, before);
+        else { movePlacement(doc.items, payload.uid, "drop", before); changed(); }
+      };
+    };
+  }
+  function dropAt(node, before = "") { node.dataset.dropBefore = before; }
+  const numbers = new Map(), numbering = new Map();
+  function drawList() {
+    list.replaceChildren();
+    for (const note of notes) {
+      if (!note.title.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())) continue;
+      const ancestors = new Set();
+      for (let p = note.parentId ?? note.parent_id; p && !ancestors.has(p);) {
+        ancestors.add(p);
+        const owner = lookup.get(p);
+        p = owner?.parentId ?? owner?.parent_id;
+      }
+      if ([...filters.values()].some(id => !ancestors.has(id))) continue;
+      const fields = documentSource(note).fields;
+      const props = Object.entries(fields).filter(([k,v]) => k !== "kind" && !internalField(k) && ["string","number"].includes(typeof v))
+        .slice(0, 3).map(([k,v]) => k + ": " + v).join(" · ");
+      const info = col(el("strong", { textContent: note.title }), hint([fields.kind ?? note.type, props].filter(Boolean).join(" · ")));
+      if (numbers.has(note.id)) info.append(hint(t("In document: {numbers}", {numbers: numbers.get(note.id).join(", ")})));
+      const entry = row(info, button("+", () => add(note), t("Add note") + " · " + note.title));
+      entry.classList.add("ri-note");
+      dragFrom(entry, { note });
+      list.append(entry);
+    }
+    if (!list.childElementCount) list.append(hint(t("No matching notes")));
+  }
+  search.oninput = drawList;
+  function drawLibrary() {
+    const filterRow = row();
+    for (const [type, name] of [["project",t("Project")],["space",t("Workspace")],["folder",t("Folder")]]) {
+      const value = filters.get(type);
+      const menu = el("details", {}, [el("summary", { textContent: lookup.get(value)?.title ?? name })]);
+      const choose = id => { if (id) filters.set(type,id); else filters.delete(type); drawLibrary(); };
+      menu.append(button(t("All"), () => choose()));
+      for (const o of lookup.values()) if (o.type === type) menu.append(button(o.title, () => choose(o.id)));
+      filterRow.append(menu);
+    }
+    library.replaceChildren(label(t("Notes")), hint(describe === "history" ? t("Choose the history note") : describe ? t("Choose a description note") : t("Drag a note into the tree or click +.")), search, filterRow, list);
+    drawList();
+  }
+  function changed() { render(); void save(); }
+  // Templates and profiles belong to the same optimistic revision as their
+  // placements. A profile can never read a half-updated set of row ids.
+  const expanded = new Set();
+  let selectedKind, sampleId;
+  function group(name) {
+    const box = el("details",{open:expanded.has(name)},[el("summary",{textContent:name})]);
+    box.ontoggle = () => { if (box.isConnected) box.open ? expanded.add(name) : expanded.delete(name); };
+    return box;
+  }
+  function picker(name, choices, choose) {
+    const box = el("details",{},[el("summary",{textContent:name})]);
+    for (const [value,title] of choices) box.append(button(title,()=>{box.open=false; choose(value);}));
+    return box;
+  }
+  function drawTemplates(catalog, sources) {
+    const box = group(t("Templates"));
+    box.append(hint(t("Map headings and properties to rows for each note kind.")));
+    options.append(box);
+    doc.layouts ??= {};
+    const others = [...records].filter(([id,title]) => id !== key && title);
+    if (others.length) {
+      box.append(picker(t("Copy templates from…"),others,async id => {
+        const destination = doc;
+        try {
+          const record = await data.get(id);
+          if (disposed || destination !== doc || failed) return;
+          if (record?.value?.schema !== 1) throw Error(t("Document unavailable"));
+          const layouts = structuredClone(record.value.doc.layouts ?? {});
+          const additions = [];
+          for (const [kind,template] of Object.entries(layouts)) {
+            if (Object.hasOwn(doc.layouts,kind)) continue;
+            for (const field of template.rows) field.id = uid();
+            additions.push([kind,template]);
+          }
+          if (!additions.length) { status.textContent = t("No new templates to copy."); return; }
+          doc.layouts = {...doc.layouts,...Object.fromEntries(additions)};
+          selectedKind = additions[0][0];
+          changed();
+        } catch (error) { status.textContent = String(error); }
+      }),hint(t("Existing templates are kept. Only missing kinds are copied.")));
+    }
+    const kinds = [...new Set([...catalog.kinds.keys(),...Object.keys(doc.layouts)])];
+    if (!kinds.includes(selectedKind)) selectedKind = kinds[0];
+    const kind = selectedKind, layout = Object.hasOwn(doc.layouts,kind) && doc.layouts[kind];
+    box.append(picker(t("Note kind") + " · " + (kind ?? "–"),kinds.map(k=>[k,k]),k=>{selectedKind=k;render();}));
+    if (!layout) {
+      box.append(hint(t("Without a template, notes print as text.")));
+      if (kind) box.append(button(t("Create template"),()=>{
+        doc.layouts = {...doc.layouts,[kind]:{type:"keyValue",width:30,rows:[{id:uid(),label:t("Title"),from:"title"}]}};
+        changed();
+      }));
+      return;
+    }
+    const samples = sources.filter(n=>(n.fields.kind ?? n.type)===kind);
+    const sample = samples.find(n=>n.id===sampleId) ?? samples[0];
+    const mini = col();
+    mini.classList.add("ri-sample");
+    function refresh() {
+      mini.replaceChildren();
+      if (!sample) return;
+      const result = builderModel({...doc,historyId:null,omit:[],order:["body"],items:[{uid:"sample",noteId:sample.id,children:[]}]},[...lookup.values()]);
+      const section = result.model?.sections[0];
+      if (section) mini.append(renderBlocks(section.blocks,new Map()));
+      else mini.append(hint(t("Hidden or unavailable")));
+    }
+    const width = input(t("Label width (%)"),String(layout.width));
+    width.inputMode = "numeric";
+    width.onchange = () => {
+      layout.width = Math.max(10,Math.min(90,Math.round(Number(width.value)||30)));
+      width.value = String(layout.width); refresh(); void save();
+    };
+    box.append(row(hint(t("Label width (%)")),width));
+    const paths = [...(catalog.kinds.get(kind) ?? ["title","body"])];
+    const typical = paths.filter(path => /^(props|section)\./.test(path) && path !== "props.kind" &&
+      !internalField(path.slice(6)) && !layout.rows.some(field => field.from === path));
+    const insert = button(t("Insert typical rows"),()=>{
+      for (const from of typical) layout.rows.push({id:uid(),from,label:from.slice(from.indexOf(".")+1)});
+      changed();
+    });
+    insert.disabled = !typical.length;
+    box.append(insert);
+    if (layout.rows.some(field => field.from === "body"))
+      box.append(hint(t("Body includes all sections. Remove this row to avoid repeating sections shown separately.")));
+    layout.rows.forEach((field,i)=>{
+      const name = input(t("Row label"),field.label);
+      name.oninput = () => {field.label=name.value;refresh();};
+      name.onchange = () => {void save();};
+      const move = j => {
+        if (!layout.rows[j]) return;
+        [layout.rows[i],layout.rows[j]]=[layout.rows[j],layout.rows[i]];
+        changed();
+      };
+      const optional = toggleButton(t("Optional"),field.optional,()=>{field.optional=!field.optional;changed();});
+      const from = picker(t("Source") + " · " + field.from,paths.map(p=>[p,p]),p=>{field.from=p;changed();});
+      box.append(col(name,from,row(optional,button("↑",()=>move(i-1),t("Move up")),button("↓",()=>move(i+1),t("Move down")),
+        button("×",()=>{layout.rows.splice(i,1);changed();},t("Remove row")))));
+    });
+    box.append(row(button(t("Add row"),()=>{layout.rows.push({id:uid(),label:t("Body"),from:"body"});changed();}),
+      button(t("Remove template"),()=>{delete doc.layouts[kind];changed();})));
+    if (sample) box.append(picker(t("Sample") + " · " + sample.title,samples.map(n=>[n.id,n.title]),id=>{sampleId=id;render();}),mini);
+    refresh();
+  }
+  function drawProfiles(catalog, sources) {
+    doc.profiles ??= {};
+    const switcher = row();
+    const select = (id,name) => {
+      const toggle = button(name,()=>{doc.profile=id;changed();});
+      toggle.dataset.on = (doc.profile || "")===id ? "yes":"no";
+      switcher.append(toggle);
+    };
+    select("",t("Full"));
+    for (const [id,p] of Object.entries(doc.profiles)) select(id,p.name || id);
+    summary.append(switcher);
+    const box = group(t("Profiles"));
+    box.append(hint(t("Hide rows, headings or notes for selected readers.")));
+    options.append(box);
+    const add = button(t("New profile"),()=>{
+      const id = uid();
+      doc.profiles[id]={name:t("New profile"),allow:[],rules:[]};
+      doc.profile=id; changed();
+    });
+    box.append(add);
+    const active = doc.profile && doc.profiles[doc.profile];
+    if (!active) {box.append(hint(t("Full shows everything.")));return;}
+    const name = input(t("Profile name"),active.name);
+    name.oninput = () => {
+      active.name=name.value;
+      switcher.querySelector('[data-on="yes"]').textContent = name.value;
+    };
+    name.onchange = () => void save();
+    box.append(name);
+    if (active.legacy) {
+      const labels = new Set([...catalog.labels,...active.allow]);
+      for (const value of labels) {
+        const chip = button(value,()=>{
+          active.allow = active.allow.includes(value) ? active.allow.filter(v=>v!==value) : [...active.allow,value];
+          changed();
+        });
+        chip.dataset.on = active.allow.includes(value) ? "yes":"no";
+        box.append(chip);
+      }
+    }
+    const rules = active.rules ??= [];
+    const placed = [];
+    function collect(items) {
+      for (const item of items) {
+        if (item.noteId) placed.push(item.noteId);
+        collect(item.children);
+      }
+    }
+    collect(doc.items);
+    const byId = new Map(sources.map(n=>[n.id,n]));
+    const targets = placed.map(id=>byId.get(id)).filter(Boolean);
+    const labelOf = r => {
+      if (r.type==="heading") return t("Hide heading") + " · " + r.name;
+      if (r.type==="property") return t("Hide note") + " · " + r.name + " = " + r.value;
+      return t("Hide row") + " · " + r.kind + " · " + (doc.layouts?.[r.kind]?.rows.find(f=>f.id===r.id)?.label ?? r.label);
+    };
+    const counts = r => targets.filter(n=>{
+      if (r.type==="property") return matchesProperty(n,r);
+      if (r.type==="heading") return [...audienceLines(n.body)].some(({heading,content})=>heading && headingKey(content.slice(heading[0].length)) === headingKey(r.name));
+      return (n.fields.kind ?? n.type)===r.kind && doc.layouts?.[r.kind]?.rows.some(f=>f.id===r.id);
+    }).length;
+    rules.forEach((rule,i)=>{
+      const count = counts(rule);
+      const chip = button(labelOf(rule) + " · " + count + " ×",()=>{rules.splice(i,1);changed();});
+      if (!count) chip.dataset.empty="yes";
+      box.append(chip);
+    });
+    const choices = new Map();
+    function offer(rule) {
+      if (rule.type === "heading") {
+        const key = "heading:" + headingKey(rule.name);
+        if (!choices.has(key) && !hiddenHeading(rules,rule.name)) choices.set(key,rule);
+        return;
+      }
+      const name = labelOf(rule);
+      if (!rules.some(r=>labelOf(r)===name)) choices.set(name,rule);
+    }
+    for (const [kind,layout] of Object.entries(doc.layouts ?? {}))
+      for (const field of layout.rows) offer({type:"row",kind,id:field.id,label:field.label});
+    for (const paths of catalog.kinds.values())
+      for (const path of paths) if (path.startsWith("section.")) offer({type:"heading",name:path.slice(8)});
+    for (const source of sources) for (const [name,raw] of Object.entries(source.fields)) if (!internalField(name))
+      for (const value of Array.isArray(raw)?raw:[raw]) if (["number","boolean","string"].includes(typeof value))
+        offer({type:"property",name,value:String(value)});
+    box.append(picker(t("Add hiding rule"),[...choices.values()].map(rule=>[rule,labelOf(rule)]),rule=>{rules.push(rule);changed();}),
+      hint(t("Orange means no matches. Click a rule to remove it.")),
+      button(t("Remove profile"),()=>{delete doc.profiles[doc.profile];doc.profile="";changed();}));
+  }
+  function drawParts() {
+    const group = el("details", {open: expanded.has("parts")}, [el("summary", {textContent:t("Cover, contents and history")})]);
+    group.ontoggle = () => { if (group.isConnected) group.open ? expanded.add("parts") : expanded.delete("parts"); };
+    for (const [k,name] of [["subtitle",t("Subtitle")],["version",t("Version override")],["date",t("Date")]]) {
+      const field = input(name, doc[k] ?? "");
+      field.onchange = () => { doc[k] = field.value.trim(); void save(); };
+      group.append(col(hint(name),field));
+    }
+    const depth = doc.depth ?? 12;
+    const setDepth = n => { doc.depth = Math.min(12, Math.max(1,n)); changed(); };
+    group.append(row(hint(t("Contents depth")),button("−",()=>setDepth(depth-1)),hint(String(depth)),button("+",()=>setDepth(depth+1))));
+    const names = {cover:t("Cover"),contents:t("Contents"),history:t("Change history"),body:t("Body")};
+    const order = doc.order ??= [...documentParts];
+    doc.omit ??= [];
+    order.forEach((part,i) => {
+      const toggle = button(names[part], () => {
+        doc.omit = doc.omit.includes(part) ? doc.omit.filter(p=>p!==part) : [...doc.omit,part];
+        changed();
+      });
+      toggle.dataset.on = doc.omit.includes(part) ? "no" : "yes";
+      toggle.setAttribute("aria-pressed", String(toggle.dataset.on === "yes"));
+      const move = j => {
+        if (!order[j]) return;
+        [order[i],order[j]] = [order[j],order[i]];
+        changed();
+      };
+      group.append(row(toggle,button("↑",()=>move(i-1),t("Move up")),button("↓",()=>move(i+1),t("Move down"))));
+    });
+    group.append(hint(t("Version, date, author, comment. The last row supplies the cover version.")),
+      button(describe === "history" ? t("Cancel") : t("Choose the history note"), () => {
+        describe = describe === "history" ? null : "history"; render();
+      }));
+    if (doc.historyId) {
+      const chosen = lookup.get(doc.historyId);
+      const history = row(hint(chosen?.title ?? t("Missing note")),button(t("Detach"),()=>{delete doc.historyId; changed();}));
+      if (!chosen) history.dataset.missing = "yes";
+      group.append(history);
+    }
+    options.append(group);
+  }
+  function drawTree(items, depth = 1) {
+    items.forEach((item, index) => {
+      const num = numbering.get(item.uid);
+      const note = lookup.get(item.noteId);
+      const missing = item.noteId && !note;
+      const title = item.chapter ? input(t("Chapter"), item.label) : el("strong", { textContent: note?.title ?? item.label });
+      if (item.chapter) title.onchange = () => { item.label = title.value.trim() || t("Chapter"); void save(); };
+      const hidden = num == null && !missing && doc.profile && !item.hidden && doc.profiles?.[doc.profile];
+      const position = hidden ? t("Hidden in profile {name}", {name:hidden.name || doc.profile}) : num ?? "–";
+      const entry = col(row(hint(position), title));
+      entry.classList.add("ri-entry");
+      entry.style.marginInlineStart = (depth - 1) * 14 + "px";
+      if (item.noteId) {
+        if (!numbers.has(item.noteId)) numbers.set(item.noteId, []);
+        numbers.get(item.noteId).push(position || t("Unnumbered"));
+        if (missing) { entry.dataset.missing = "yes"; entry.append(hint(t("Missing note. Restore it or remove the placement before exporting."))); }
+        else if (item.chapter) entry.append(hint(note.title));
+      }
+      const controls = row();
+      for (const [glyph, action, name] of [["↑",-1,t("Move up")],["↓",1,t("Move down")],["→","indent",t("Indent")],["←","outdent",t("Outdent")]]) {
+        controls.append(button(glyph, () => { movePlacement(doc.items,item.uid,action); changed(); }, name));
+      }
+      const numbered = num == null ? item.numbered !== false : !!num;
+      const toggle = button(numbered ? t("Numbered") : t("Unnumbered"), () => { item.numbered = !numbered; changed(); });
+      toggle.setAttribute("aria-pressed", String(numbered));
+      controls.append(toggle);
+      if (item.chapter) {
+        const diagram = toggleButton(t("Chain diagram"),item.diagram,()=>{ item.diagram = !item.diagram; changed(); });
+        controls.append(diagram);
+      }
+      if (num == null && !missing) entry.dataset.excluded = "yes";
+      if (item.chapter) controls.append(button(describe === item ? t("Cancel") : t("Description note"), () => {
+        describe = describe === item ? null : item; render();
+      }));
+      if (item.chapter && item.noteId) controls.append(button(t("Detach"), () => { delete item.noteId; changed(); }));
+      controls.append(button("×", () => { items.splice(index,1,...item.children); describe = null; changed(); }, t("Remove placement")));
+      entry.append(controls);
+      dragFrom(entry, {uid:item.uid});
+      dropAt(entry,item.uid);
+      tree.append(entry);
+      drawTree(item.children, depth + 1);
+    });
+  }
+  function example() {
+    const samples = [
+      [t("Sky survey"), t("Record the cloud cover.")],
+      [t("Rain gauge"), t("Read the gauge at noon.")],
+    ].map(([title,content]) => ({id:uid(), type:"note", title, content, props:{kind:"job"}}));
+    const children = samples.map(note => ({uid:uid(),noteId:note.id,label:note.title,children:[]}));
+    return create({title:t("Weather journal"),samples,items:[{uid:uid(),chapter:true,label:t("Observations"),children}]});
+  }
+  async function migrate(id) {
+    panel.inert=true;
+    try {
+      const rows = await context.data.objects.query({limit:5000});
+      const root = rows.find(n=>n.id===id);
+      if (!root) throw Error(t("Missing note"));
+      const result = importDocument(root,rows);
+      if (result.diagnostics.length) {
+        diagnostics.replaceChildren(label(t("Import stopped")), ...result.diagnostics.map(d=>
+          hint(warningText(d))));
+        return;
+      }
+      updateNotes(rows);
+      // Deterministic identity also prevents simultaneous imports on two clients.
+      const bytes = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(id));
+      const target = "doc:import-" + [...new Uint8Array(bytes)].map(b=>b.toString(16).padStart(2,"0")).join("");
+      await open(target,result.doc);
+      if (failed || key!==target || !version) return;
+      const offer = col(hint(t("Imported. You can delete these notes yourself if no other document uses them.")),
+        ...result.configs.map(original => hint(original.title)),
+        button(t("Dismiss"),()=>offer.remove()));
+      diagnostics.replaceChildren(offer);
+    } catch (error) {status.textContent=String(error);}
+    finally {panel.inert=false;}
+  }
+  function welcome(name) {
+    const title = () => name.value.trim() || t("Untitled");
+    editor.replaceChildren(label(t("New document")),
+      hint(t("A document arranges notes into chapters. The text stays in your notes.")),
+      hint(t("Choose the order here. ReportIt saves it automatically and builds a printable preview.")),
+      name,row(button(t("Create"),()=>create({title:title(),items:[]})),
+        button(t("+ Empty chapter"),()=>create({title:title(),items:[{uid:uid(),chapter:true,label:t("Chapter"),children:[]}]}))),
+      button(t("Start with an example"),example),
+      hint(t("The weather journal includes two sample observations saved only in ReportIt.")));
+    const legacy = group(t("Document notes · Experimental"));
+    legacy.append(hint(t("Import once. References become full repeats. The original notes stay in place.")));
+    for (const n of lookup.values()) {
+      if (n.type!=="note" || documentSource(n).fields.reportit!=="document") continue;
+      const saved = imported.get(n.id);
+      legacy.append(button((saved ? t("Open imported document") : t("Import")) + " · " + n.title,
+        ()=>saved ? open(saved) : migrate(n.id)));
+    }
+    editor.append(legacy);
+  }
+  function render() {
+    if (disposed) return;
+    generate.hidden = !doc;
+    generate.disabled = !doc?.items.length || failed;
+    options.replaceChildren();
+    summary.replaceChildren();
+    const storage = el("details",{},[el("summary",{textContent:t("Where is this saved?")}),
+      hint(t("Documents are stored in plugin data, included in backups and synced when sync is enabled."))]);
+    options.append(storage);
+    if (!doc) {
+      library.replaceChildren(label(t("Documents")));
+      if (!records.size) library.append(hint(t("No documents yet")));
+      const name = input(t("Document title"));
+      welcome(name);
+      for (const [id,title] of records) library.append(button(title || t("Document unavailable"), () => open(id)));
+      return;
+    }
+    const name = input(t("Document title"), doc.title || t("Untitled"));
+    name.onchange = () => { doc.title = name.value.trim() || t("Untitled"); name.value = doc.title; void save(); };
+    const tools = row(button(t("Documents"), async () => { await pending; if (!failed) void open(null); }),
+      button(t("Duplicate"), () => create({...structuredClone(doc), importId:undefined, title: doc.title + " · " + t("Copy")})),
+      button(t("Delete"), () => { confirming = true; render(); }));
+    if (confirming) tools.replaceChildren(hint(t("Delete this document? Notes stay unchanged.")),
+      button(t("Cancel"), () => { confirming = false; render(); }),
+      button(t("Delete document"), async () => {
+        panel.inert = true;
+        await write(async () => { await data.delete(key,{expectedVersion:version}); records.delete(key); if(doc.importId) imported.delete(doc.importId); });
+        panel.inert = false;
+        if (!failed) await open(null);
+      }));
+    const chapter = button(t("+ Chapter"), () => { doc.items.push({uid:uid(),chapter:true,label:t("Chapter"),children:[]}); changed(); });
+    tree.replaceChildren();
+    numbers.clear();
+    numbering.clear();
+    builderModel(doc, [...lookup.values()], [], numbering);
+    drawTree(doc.items);
+    drawParts();
+    const end = hint(t("Drop here to append"));
+    dropAt(end);
+    tree.append(end);
+    editor.replaceChildren(tools, name, hint(t("Move a chapter with its children. Indent for a sublevel.")), chapter, tree);
+    drawLibrary();
+    summary.append(label(t("Preview document")), hint(t("Choose a profile, then check the pages before printing.")));
+    const placed = notes.filter(note => numbers.has(note.id));
+    const catalog = settingsCatalog(placed), sources = placed.map(documentSource);
+    drawProfiles(catalog,sources);
+    drawTemplates(catalog,sources);
+  }
+  async function build(rows, logos) {
+    await pending;
+    if (failed) return;
+    updateNotes(rows);
+    render();
+    const result = builderModel(doc, [...lookup.values()], logos);
+    const warnings = result.diagnostics.filter(d=>d.code !== "mention" && (!doc.profile || !result.model));
+    diagnostics.replaceChildren(...warnings.map(d => hint(warningText(d))));
+    if (result.diagnostics.some(d=>d.code === "mention"))
+      diagnostics.append(hint(t("Some lines were hidden because they mention a hidden note.")));
     return result;
   }
-  return { panel, generate, diagnostics, status, build, showList, settings };
+  return { panel, generate, diagnostics, status, build, showList, settings: { dispose() { disposed = true; } } };
 }
 
 // Read-only settings forms. Keep entries in arrays so a duplicate name

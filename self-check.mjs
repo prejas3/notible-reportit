@@ -6,6 +6,7 @@
  *
  * node plugins/notible-reportit/self-check.mjs
  */
+import { journal } from "../../scripts/cdp/scenarios/long-notes-fixture.cjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import plugin, {
@@ -48,8 +49,8 @@ assert.ok(plugin.manifest, "the entry module must export a manifest");
 for (const field of ["id", "name", "version", "apiVersion", "description", "author"]) {
   assert.equal(plugin.manifest[field], declared[field], `${field} must match plugin.json`);
 }
-assert.equal(declared.apiVersion, "1.30", "preview links use the 1.30 opener");
-assert.deepEqual([...declared.permissions].sort(), ["data.read", "media.read", "workspace.ui"]);
+assert.equal(declared.apiVersion, "1.31", "document storage requires API 1.31");
+assert.deepEqual([...declared.permissions].sort(), ["data.read", "media.read", "pluginData", "workspace.ui"]);
 assert.equal(typeof plugin.onload, "function");
 assert.equal(typeof plugin.onunload, "function");
 
@@ -278,7 +279,7 @@ assert.ok(source.includes("IMAGE_BUDGET_BYTES") && source.includes("IMAGE_CONCUR
 assert.ok(source.includes("limit: 5000") && source.includes("pool.length === 5000"), "the 5000-row query cap is surfaced, not swallowed");
 assert.ok(source.includes('addEventListener("pointerdown"') && source.includes('addEventListener("pointermove", move)') && !source.includes('draggable'), "reorder is pointer-drag (HTML5 DnD is dead in the Tauri webview)");
 assert.ok(source.includes("reportit-move") && source.includes("movePick("), "the pick list also has explicit up/down buttons, not drag only");
-assert.ok(!source.includes("context.storage") && !source.includes("data.write"), "no cross-session persistence, no writes: builder state is a module-scoped var only");
+assert.ok(!source.includes("context.storage") && !source.includes("objects.update("), "no source note edits or local-only document storage");
 assert.ok(/let builderMemory = null;/.test(source) && source.includes("saveMemory()"), "the builder restores this session's last title/filters/selection from an in-memory var");
 
 // --- collectProperties: schema fields + per-note ad-hoc _customFields
@@ -720,6 +721,19 @@ const atlasSource = { id: "atlas", title: "Atlas", content:
 const cirrus = { id: "sky", title: "Cirrus", props: '{"height":100}', content:
   "---\nkind: job\naudience: public\n---\n## Ice\nCrystals\n~~~\n## Ignored\n~~~" };
 const settingsPool = [gridSource, atlasSource, cirrus, restricted, sharedChain];
+for (const size of [1,40]) {
+  const branch = "- Sky\n  - [[Cirrus]]\n  - [[Cirrus]] {ref}";
+  const root = {...atlasSource,content:atlasSource.content.replace("- [[Cirrus]]",Array(size).fill(branch).join("\n"))};
+  const notes = [root,gridSource,cirrus];
+  const before = JSON.stringify(notes);
+  const migrated = importDocument(root,notes);
+  assert.deepEqual(migrated.diagnostics,[]);
+  assert.equal(migrated.doc.items[0].children[1].noteId,"sky");
+  const expected = documentModel({...root,content:root.content.replaceAll(" {ref}","")},notes);
+  assert.deepEqual(builderModel(migrated.doc,notes).model,expected.model);
+  assert.equal(JSON.stringify(notes),before);
+  assert.ok(importDocument(root,[root,gridSource]).diagnostics.some(d=>d.code==="missing"));
+}
 const catalog = settingsCatalog(settingsPool);
 assert.deepEqual([...catalog.labels], ["public", "internal"]);
 assert.deepEqual(catalog.targets.map(o => o.key), ["layouts", "profiles"]);
@@ -827,4 +841,44 @@ console.log("Read-only settings forms, validation and paste checks passed.");
   assert.ok(markerBuild("## Sample {auXXXnce: internal}").model);
   assert.ok(markerBuild("## Example `{adience: internal}`\n~~~\n{audince: internal}\n~~~").model);
   console.log("Profile label sources, saved labels and audience spelling checks passed.");
+}
+
+import { builderModel, importDocument } from "./main.js";
+{
+  const row = (type, values) => ({type:"tableRow", content:values.map(text=>({type,content:[
+    {type:"paragraph",content:[{type:"text",text}]}
+  ]}))});
+  const content = JSON.stringify({type:"doc",content:[{type:"table",content:[
+    row("tableHeader",["Version","Date","Author","Comment"]),
+    row("tableCell",["A","2026-03-01","Fern","Pink | white"])
+  ]}]});
+  const table = renderMarkdown(tiptapToMarkdown(content))[0];
+  assert.equal(table.head.length,4);
+  assert.equal(table.rows[0][3][0].text,"Pink | white");
+  const result = builderModel({title:"Journal",items:[],historyId:"h"},[{id:"h",type:"note",title:"Log",content}]);
+  assert.equal(result.model.history.blocks[0].rows[0][3][0].text,"Pink | white");
+}
+{
+  const note = (id, audience) => ({id,type:"note",title:id,content:journal(id, id === "Rose" ? "Fern" : "Rose"),props:{audience}});
+  const notes = [note("Fern","team"),note("Rose","guest"),{id:"revisions",title:"Ledger",type:"note",
+    content:"| Version | Date | Author | Comment |\n| --- | --- | --- | --- |\n| A | 12.02.29 | Iris | Draft |\n| B | 13.02.29 | Iris | Final |"}];
+  const placement = (noteId,uid) => ({noteId,uid,children:[]});
+  const branch = {chapter:true,uid:"sky",label:"Sky",children:[placement("Fern","f"),placement("Rose","a")]};
+  const doc = {title:"Garden",historyId:"revisions",items:[branch,placement("Rose","b")],profiles:{guest:{allow:["guest"]}},profile:"guest"};
+  const model = () => builderModel(doc,notes).model;
+  assert.deepEqual(model().toc,["Change history","1 Sky","1.1 Rose","2 Rose"]);
+  assert.equal(model().cover.description,"B");
+  assert.equal(model().history.blocks[0].rows.length,2);
+  branch.numbered=false;
+  assert.deepEqual(model().toc,["Change history","Sky","Rose","1 Rose"]);
+  branch.children[1].numbered=true;
+  assert.deepEqual(model().toc,["Change history","Sky","1 Rose","2 Rose"]);
+  doc.depth=1;
+  doc.order=["body","history","contents","cover"];
+  doc.version="C";
+  assert.deepEqual(model().toc,["Sky","2 Rose","Change history"]);
+  assert.equal(model().cover.description,"C");
+  doc.omit=["cover","history"];
+  assert.deepEqual(model().parts,["body","contents"]);
+  console.log("Builder numbering, repeat, profile, history and part order passed");
 }
