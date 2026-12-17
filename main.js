@@ -605,8 +605,29 @@ function renderBlocks(blocks, dataUris) {
       // parsed into the page: nothing inside the SVG can run.
       const svg = dataUris.get(DIAGRAM_KEY + block.text);
       const img = el("img", { className: "rp-diagram", alt: t("Diagram") });
-      const width = Number(svg.match(/viewBox="[\d.-]+ [\d.-]+ ([\d.]+) /)?.[1]);
-      if (width > 0) img.style.width = `${width}px`;
+      const view = svg.match(/viewBox="[-\d.]+ [-\d.]+ ([\d.]+) ([\d.]+)"/);
+      if (view && +view[1]>0 && +view[2]>0 && Number.isFinite(+view[2])) {
+        img.style.width = view[1]+"px";
+        img.dataset.height = view[2];
+        // For a single vertical chain, the middle connector is a safe
+        // column break. Leave branching or unfamiliar SVGs untouched.
+        if (+view[2] > 1100 && +view[1] < 460) {
+          const root = new DOMParser().parseFromString(svg,"image/svg+xml").documentElement;
+          const nodes = [...root.querySelectorAll("g.node")].map(n=>{
+            const xy = n.getAttribute("transform")?.match(/^translate\(([-.\d]+)[, ]+([-.\d]+)\)$/);
+            const rect = n.querySelector("rect.label-container");
+            if (xy && rect) return { x:+xy[1],y:+xy[2],height:+rect.getAttribute("height") };
+          });
+          if (nodes.length>=4 && nodes.every(n=>n?.height>0 && n.x===nodes[0].x)) {
+            nodes.sort((a,b)=>a.y-b.y);
+            const mid = Math.ceil(nodes.length/2);
+            const bottom = nodes[mid-1].y+nodes[mid-1].height/2;
+            const top = nodes[mid].y-nodes[mid].height/2;
+            if (top-bottom>=12) img.dataset.cut = (bottom+top)/2 - Number(root.getAttribute("viewBox").split(/\s+/)[1]);
+          }
+        }
+        img.dataset.font = svg.match(/font-size:\s*([\d.]+)px/)?.[1] || "16";
+      }
       img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
       frag.append(img);
     } else if (block.kind === "code") {
@@ -769,6 +790,87 @@ async function renderReport(model, dataUris, measurementHost) {
     }
     return headings.length > 0;
   };
+  // Scale from the SVG viewBox, not the height of its already capped CSS box.
+  // Very long chains continue at readable size with a shared strip so text
+  // across a sheet boundary can always be read on one of the two sheets.
+  function diagram(img) {
+    const natural = Number(img.dataset.height);
+    if (!natural) {
+      if (!place(img)) { keepHeadings(); if (!place(img)) newPage("case").append(img); }
+      return;
+    }
+    const width = parseFloat(img.style.width);
+    const maxScale = Math.min(1,content.clientWidth/width);
+    const minimum = Math.min(maxScale,Math.max(.6,7*96/72/(Number(img.dataset.font)||16)));
+    const lead = content.lastElementChild;
+    const intro = lead?.matches("p") && lead.offsetHeight<=72 && lead.previousElementSibling?.matches(".rp-section-head,h1,h2,h3,h4,h5,h6");
+    const head = intro ? lead.previousElementSibling : lead;
+    if (head?.matches(".rp-section-head")) head.classList.add("rp-compact");
+    if (intro) lead.style.marginBottom="4px";
+    img.style.maxHeight="none";
+    img.style.marginBlock="4px 0";
+    function available() {
+      content.append(img);
+      const space = content.getBoundingClientRect().bottom-img.getBoundingClientRect().top;
+      img.remove();
+      return Math.floor(space);
+    }
+    let space = available();
+    const cut = Number(img.dataset.cut);
+    // A folded chain is tried here and again on a fresh sheet, before slicing.
+    function columns() {
+      const columnScale = Math.min(1,(content.clientWidth-48)/(2*width),space/Math.max(cut,natural-cut));
+      if (space>=minimum*natural || columnScale<minimum || !(cut>0 && cut<natural)) return false;
+      const pair = el("div",{className:"rp-diagram-columns"});
+      for (const [start,end] of [[0,cut],[cut,natural]]) {
+        const picture = img.cloneNode();
+        picture.style.width = width*columnScale+"px";
+        picture.style.height = natural*columnScale+"px";
+        picture.style.margin = "0";
+        picture.style.transform = "translateY("+(-start*columnScale)+"px)";
+        const column = el("div",{className:"rp-diagram-slice"},[picture]);
+        column.style.height = (end-start)*columnScale+"px";
+        pair.append(column);
+      }
+      return place(pair);
+    }
+    if (columns()) return;
+    if (space<minimum*natural) {
+      const group = [];
+      if (intro) group.unshift(lead);
+      let prev = head;
+      while (prev?.matches(".rp-section-head,h1,h2,h3,h4,h5,h6")) {
+        group.unshift(prev);
+        prev = prev.previousElementSibling;
+      }
+      if (prev) {
+        newPage("case").append(...group);
+        space = available();
+        if (columns()) return;
+      }
+    }
+    const scale = Math.min(maxScale,Math.max(minimum,space/natural));
+    const height = Math.round(natural*scale);
+    img.style.width = width*scale+"px";
+    img.style.height = height+"px";
+    if (height<=space && place(img)) return;
+    img.style.marginBlock="0";
+    let offset = 0;
+    while (offset<height) {
+      if (space<120) { newPage("case"); space=content.clientHeight; }
+      if (space<120) throw new Error(t("An image or block cannot fit on an A4 page."));
+      const slice = el("div",{className:"rp-diagram-slice"});
+      const picture = img.cloneNode();
+      picture.style.transform = "translateY("+(-offset)+"px)";
+      slice.style.height = Math.min(space,height-offset)+"px";
+      slice.append(picture);
+      content.append(slice);
+      if (offset+space>=height) break;
+      offset += space-48;
+      newPage("case");
+      space=content.clientHeight;
+    }
+  }
   // Split only oversized text blocks, preserving inline marks with DOM ranges.
   // Whole ordinary paragraphs move to the next sheet; long paragraphs/code can
   // continue across sheets without a clipping boundary or a fixed footer overlap.
@@ -802,6 +904,11 @@ async function renderReport(model, dataUris, measurementHost) {
         else high = middle - 1;
       }
       best = splitEnd(full, start, best);
+      // Keep short final code lines with their predecessor.
+      if (node.tagName==="PRE" && best>start && best<full.length && !full.slice(best).trimEnd().includes("\n")) {
+        const previous = full.lastIndexOf("\n",best-2)+1;
+        if (previous>start && full.slice(start,previous).includes("\n")) best=previous;
+      }
       if (best === start && content.childNodes.length) { newPage(kind); continue; }
       if (best === start) throw new Error(t("This block cannot fit safely on an A4 page."));
       const part = piece(node, start, best);
@@ -813,7 +920,7 @@ async function renderReport(model, dataUris, measurementHost) {
   };
   try {
   await document.fonts.ready;
-  for (const part of model.parts ?? ["cover", "contents", "body"]) {
+  for (const part of model.parts ?? (model.coverEnabled === false ? ["contents","body"] : ["cover", "contents", "body"])) {
     if (part === "cover") {
       newPage("cover");
       const cover = el("header", { className: "rp-cover" });
@@ -865,7 +972,7 @@ async function renderReport(model, dataUris, measurementHost) {
         if (section.properties.length) {
           const propsList = el("dl", { className: "rp-section-props" });
           for (const p of section.properties) {
-            propsList.append(el("dt", { textContent: p.label }), el("dd", { textContent: p.value }));
+            propsList.append(el("div",{},[el("dt", { textContent: p.label }), el("dd", { textContent: p.value })]));
           }
           heading.append(propsList);
         }
@@ -883,11 +990,7 @@ async function renderReport(model, dataUris, measurementHost) {
               list.append(item); flow(list);
             }
           } else if (block.classList?.contains("rp-diagram")) {
-            // A picture, not text: never split; CSS caps its height to one sheet.
-            if (!place(block)) {
-              keepHeadings();
-              if (!place(block)) newPage("case").append(block);
-            }
+            diagram(block);
           } else if (block.tagName === "TABLE" && block.tBodies[0]?.rows.length) {
             if (part === "history") block.classList.add("rp-history");
             // If even the minimum widths exceed the sheet, allow emergency
@@ -1103,7 +1206,18 @@ function formatDate(date) {
 }
 
 // NO-390: line icons for the side nav and the outlined mark beside each view's title.
+// Popovers sit in the top layer at fixed coordinates taken from their
+// anchor. Place them as they open and again while the window resizes.
+function keepPlaced(menu, place) {
+  menu.addEventListener("beforetoggle", e => { if (e.newState === "open") place(); });
+  menu.addEventListener("toggle", e => {
+    if (e.newState === "open") addEventListener("resize", place);
+    else removeEventListener("resize", place);
+  });
+}
+
 const ICONS = {
+  filter: "M3 6h18M6 12h12M9 18h6",
   note: "M5 2h9l5 5v15H5zM14 2v6h5M9 12h6M9 16h6",
   outline: "M8 5h13M8 12h13M8 19h13M3 5h1M3 12h1M3 19h1",
   profiles: "M4 21v-3q0-5 8-5t8 5v3M16 6a4 4 0 1 1-8 0 4 4 0 1 1 8 0",
@@ -1172,6 +1286,10 @@ function mountSurface(context, { container }) {
   let savedDocTitle = null;
   const restorePrint = () => {
     if (printHost) {
+      for (const link of printHost.querySelectorAll("[data-print-href]")) {
+        link.setAttribute("href",link.dataset.printHref);
+        delete link.dataset.printHref;
+      }
       if (printHost.firstChild && preview) preview.append(printHost.firstChild);
       printHost.remove();
       printHost = null;
@@ -1250,7 +1368,7 @@ function mountSurface(context, { container }) {
         footerNote: footerNoteInput.value,
         footerLogoUri,
         coverLogos: [...coverLogos],
-        pageFlow,
+        pageFlow, quickLinks, quickCover,
         footerAlign: footerAlignValue,
         pageNumbers: numberPages,
         types: [...filters.types],
@@ -1280,8 +1398,10 @@ function mountSurface(context, { container }) {
       chip.addEventListener("click", () => {
         if (filters.types.has(type)) { filters.types.delete(type); chip.dataset.on = "no"; }
         else { filters.types.add(type); chip.dataset.on = "yes"; }
+        chip.setAttribute("aria-pressed", String(filters.types.has(type)));
         renderPool();
       });
+      chip.setAttribute("aria-pressed", String(filters.types.has(type)));
       typeChips.append(chip);
     }
     // Container / tag filters use the host's themed Select (`context.ui.mountSelect`,
@@ -1314,20 +1434,29 @@ function mountSurface(context, { container }) {
     const searchInput = el("input", { className: "reportit-search", type: "search", placeholder: t("Search titles…") });
     searchInput.value = filters.search;
     searchInput.addEventListener("input", () => { filters.search = searchInput.value.trim().toLowerCase(); renderPool(); });
-    const typeDetails = el("details", { className: "reportit-type-filter" }, [el("summary", { textContent: t("Types") }), typeChips]);
-    filterBar.append(searchInput, containerMount, tagMount, typeDetails);
+    const typeSummary = el("strong");
+    const typeDetails = el("div",{className:"ri-search-menu",popover:"auto"},[typeSummary,typeChips]);
+    const filter = el("button",{type:"button",className:"ri-filter-button",ariaLabel:t("Filter")},[icon("filter")]);
+    filter.popoverTargetElement = typeDetails;
+    keepPlaced(typeDetails,()=>{
+      const rect = filterBar.getBoundingClientRect();
+      typeDetails.style.right = Math.max(8,innerWidth-rect.right)+"px";
+      typeDetails.style.top = rect.bottom+4+"px";
+      typeDetails.style.maxHeight = Math.max(100,innerHeight-rect.bottom-16)+"px";
+    });
+    filterBar.append(icon("search"),searchInput,filter,typeDetails);
     const poolCount = el("span", { className: "reportit-count" });
     poolCol.append(
       el("h3", { className: "reportit-col-head reportit-pool-head" }, [textNode(t("Choose content")), poolCount]),
-      filterBar,
     );
 
     const poolList = el("div", { className: "reportit-list" });
     const selectAll = el("input", { type: "checkbox", className: "nb-check" });
     const selectAllText = el("span", { textContent: t("Select all results") });
-    poolCol.append(el("label", { className: "reportit-select-all" }, [selectAll, selectAllText]), poolList);
+    typeDetails.append(el("label", { className: "reportit-select-all" }, [selectAll, selectAllText]));
+    poolCol.append(el("div",{className:"ri-results"},[filterBar,poolList]));
     const clearBtn = el("button", { type: "button", className: "reportit-bulk", textContent: t("Clear selection") });
-    poolCol.append(el("div", { className: "reportit-bulkrow" }, [clearBtn]));
+
 
     const matchesFilters = (o) => {
       if (filters.types.size && !filters.types.has(o.type)) return false;
@@ -1363,7 +1492,9 @@ function mountSurface(context, { container }) {
       selectAll.checked = rows.length > 0 && unpicked === 0;
       selectAll.indeterminate = unpicked > 0 && unpicked < rows.length;
       selectAllText.textContent = t("Select all results ({count})", { count: rows.length });
-      typeDetails.querySelector("summary").textContent = filters.types.size ? `Types (${filters.types.size})` : t("Types · All");
+      typeSummary.textContent = filters.types.size ? t("Types")+" · "+filters.types.size : t("Types · All");
+      filter.title = typeSummary.textContent;
+      filter.classList.toggle("ri-active",!!filters.types.size);
       clearBtn.disabled = selectedIds.length === 0;
       for (const o of rows) {
         const row = el("label", { className: "reportit-poolrow" });
@@ -1412,6 +1543,9 @@ function mountSurface(context, { container }) {
       };
       return control;
     }
+    let quickLinks = mem.quickLinks !== false, quickCover = mem.quickCover !== false;
+    const linkSwitch = printSwitch(t("Clickable contents in PDF"),quickLinks,on=>{ quickLinks=on; });
+    const coverSwitch = printSwitch(t("Cover"),quickCover,on=>{ quickCover=on; numberLabel(); });
     const flowSwitch = printSwitch(t("Each note on a new page"), pageFlow === "separate",
       on => { pageFlow = on ? "separate" : "continuous"; });
     flowSwitch.title = t("Turn off to let notes flow continuously.");
@@ -1424,8 +1558,10 @@ function mountSurface(context, { container }) {
       onChange: (value) => { footerAlignValue = value; saveMemory(); },
     }));
     let numberPages = mem.pageNumbers === true;
-    const numberSwitch = printSwitch(t("Number pages (including cover)"), numberPages,
+    const numberSwitch = printSwitch("", numberPages,
       on => { numberPages = on; });
+    const numberLabel = () => { numberSwitch.textContent = quickCover ? t("Number pages (including cover)") : t("Number pages"); };
+    numberLabel();
     const logoInput = el("input", { className: "reportit-logo-input-native", type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", hidden: true });
     const logoChoose = el("button", { type: "button", className: "ri-pill", textContent: t("Choose image"), ariaLabel: t("Choose footer logo") });
     const logoStatus = el("span", { className: "reportit-logo-status", textContent: t("No logo chosen") });
@@ -1742,14 +1878,66 @@ function mountSurface(context, { container }) {
       expand.setAttribute("aria-expanded", String(visible));
     }
     expand.onclick = () => showOutline(outline.hidden);
-    const scale=el("strong");
-    expand.after(scale);
-    const fit = new ResizeObserver(() => {
-      if (preview.clientWidth) scale.textContent = (documentMode ? Math.round((preview.clientWidth-26)*25.4/210/96*100) : 100)+"% · A4";
-      if (preview.clientWidth && documentMode) {
-        preview.style.setProperty("--ri-zoom", String((preview.clientWidth - 26) / (210 * 96 / 25.4)));
-      }
+    const zoomKey = "notible.reportit.previewZoom";
+    const presets = [["width",t("Fit width")],["page",t("Fit page")],
+      ...[50,75,100,125,150,175,200].map(n=>[String(n),n+"%"])];
+    // Each mode keeps its own choice: Quick report opens at 100% as before
+    // 0.10.1, Document at Fit width.
+    const zoomDefaults = {quick:"100",document:"width"}, zoomChoice = {...zoomDefaults};
+    let percent = 100;
+    const zoomMode = () => documentMode ? "document" : "quick";
+    for (const mode of Object.keys(zoomChoice)) try {
+      const saved = localStorage.getItem(zoomKey+"."+mode);
+      if (saved==="width" || saved==="page" || (+saved>=50 && +saved<=200)) zoomChoice[mode]=saved;
+    } catch { /* Storage is optional in embedded viewers. */ }
+    const control = (label,textContent,onclick)=>el("button",{type:"button",className:"reportit-chip",ariaLabel:label,title:label,textContent,onclick});
+    function updateZoom() {
+      if (!preview.clientWidth) return;
+      const width = (preview.clientWidth-26)*25.4/210/96;
+      const height = (parseFloat(getComputedStyle(preview).maxHeight)-26)*25.4/297/96;
+      const choice = zoomChoice[zoomMode()];
+      const zoom = choice==="width" ? width : choice==="page" ? Math.min(width,height) : +choice/100;
+      percent = Math.round(100*zoom);
+      scale.textContent = percent+"% · A4 ▾";
+      preview.style.setProperty("--ri-zoom",String(zoom));
+      for (const item of menu.children) item.setAttribute("aria-current",String(item.dataset.zoom===choice));
+    }
+    function chooseZoom(value) {
+      const mode = zoomMode();
+      zoomChoice[mode]=value;
+      try { localStorage.setItem(zoomKey+"."+mode,value); } catch { /* session only */ }
+      updateZoom();
+    }
+    const step = delta=>chooseZoom(String(Math.max(50,Math.min(200,percent+delta))));
+    const menu = el("div",{className:"ri-document-menu ri-zoom-menu",popover:"auto"},presets.map(([value,label])=>{
+      const item = control(label,label,()=>{menu.hidePopover();chooseZoom(value);scale.focus();});
+      item.dataset.zoom = value;
+      return item;
+    }));
+    const scale = control(t("Preview zoom"),"",()=>{});
+    keepPlaced(menu,()=>{
+      const rect = scale.getBoundingClientRect();
+      menu.style.top = rect.bottom+4+"px";
+      menu.style.right = Math.max(8,innerWidth-rect.right)+"px";
     });
+    scale.popoverTargetElement = menu;
+    expand.after(el("div",{className:"ri-zoom"},[control(t("Zoom out"),"−",()=>step(-10)),scale,
+      control(t("Zoom in"),"+",()=>step(10)),menu]));
+    previewWrap.tabIndex=0;
+    previewWrap.addEventListener("keydown",e=>{
+      if (!e.ctrlKey || !["+","=","-","0"].includes(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key==="0") chooseZoom(zoomDefaults[zoomMode()]);
+      else step(e.key==="-"?-10:10);
+    });
+    previewWrap.addEventListener("wheel",e=>{
+      if (!e.ctrlKey || !previewWrap.contains(document.activeElement)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      step(e.deltaY<0?10:-10);
+    },{passive:false});
+    const fit = new ResizeObserver(updateZoom);
     fit.observe(preview);
     mountedControls.push({dispose: () => fit.disconnect()});
     shell.append(previewWrap);
@@ -1783,9 +1971,10 @@ function mountSurface(context, { container }) {
 
     function quickView(i){
 
-      containerMount.classList.add("ri-side");
+      // The host portals Select options outside the browser's popover layer.
+      const scopes = el("div",{className:"reportit-bulkrow ri-side"},[containerMount,tagMount]);
       const heading=el("div",{className:"ri-heading"},[
-        mark(i ? QUICK_ICONS[i] : "quick"),el("strong",{className:"ri-title",textContent:i ? quickNames[i] : t("Quick report")}),containerMount,
+        mark(i ? QUICK_ICONS[i] : "quick"),el("strong",{className:"ri-title",textContent:i ? quickNames[i] : t("Quick report")}),scopes,
         el("span",{className:"rp-note ri-sub",textContent:[t("Choose notes and arrange them in print order."),t("Page breaks, numbering and properties."),t("Cover logos and the page footer.")][i]})
       ]);
       builder.replaceChildren(heading,navigation(quickNames,i,quickView));
@@ -1794,7 +1983,7 @@ function mountSurface(context, { container }) {
         const pane=i===1?layout:logos;
         pane.classList.add("ri-wide");
         builder.append(pane);
-        if(i===1){propertiesDetails.open=true;printCard.append(flowSwitch,numberSwitch);}
+        if(i===1){propertiesDetails.open=true;printCard.append(flowSwitch,numberSwitch,coverSwitch,linkSwitch);}
       }
       if(!i) detailsCard.append(flowSwitch,numberSwitch);
       builder.append(genNote);
@@ -1861,6 +2050,12 @@ function mountSurface(context, { container }) {
       // Reparent the document out of every overflow/clip ancestor so the print
       // engine can paginate it, print, and put it back on afterprint.
       printHost = el("div", { id: "rp-print-host" });
+      if (preview.dataset.links==="false") {
+        for (const link of preview.querySelectorAll(".rp-toc-entry[href]")) {
+          link.dataset.printHref = link.getAttribute("href");
+          link.removeAttribute("href");
+        }
+      }
       printHost.append(preview.firstChild);
       document.body.append(printHost);
       requestAnimationFrame(() => { window.print(); });
@@ -1920,6 +2115,8 @@ function mountSurface(context, { container }) {
         footer: { note: footerNoteInput.value, logoUri: footerLogoUri, align: footerAlignValue, pageNumbers: numberPages },
         coverLogos,
       });
+      if (!documentMode) model.coverEnabled = quickCover;
+      preview.dataset.links = String(documentMode ? model.pdfLinks !== false : quickLinks);
       const documentPages = await renderReport(model, result.uris, root);
       if (disposed) return;
       preview.replaceChildren(documentPages);
@@ -1955,6 +2152,8 @@ function mountSurface(context, { container }) {
       if (documentMode) pages.before(documents.diagnostics);
       tabs.hidden = documents.panel.hidden = builder.hidden = true;
       previewWrap.hidden = false;
+      updateZoom();
+      previewWrap.focus({preventScroll:true});
       status.textContent = "";
       } catch (cause) {
         if (!disposed) status.textContent = t("Could not prepare the report: {reason}", { reason: String(cause?.message ?? cause) });
@@ -2026,7 +2225,13 @@ const styles = `
 .ri-docs .ri-sample { overflow: auto; max-height: 230px; padding: 8px; overflow-wrap: anywhere; }
 .ri-docs .ri-sample table { color: inherit; }
 .ri-docs .ri-sample img { max-width: 100%; }
-.ri-docs [data-over=yes] { box-shadow: inset 0 3px var(--notible-accent); }
+.ri-docs .ri-scroll { position:relative; --ri-step:22px; }
+.ri-docs .ri-floating, .ri-docs .ri-drop { position:fixed; z-index:100; pointer-events:none; }
+.ri-docs .ri-floating { box-sizing:border-box; background:var(--notible-surface); box-shadow:0 6px 20px #0003; opacity:.85; }
+.ri-docs .ri-drop { border-top:2px solid var(--notible-accent); color:var(--notible-text); font-weight:bold; text-shadow:0 0 3px var(--notible-surface); }
+.ri-docs .ri-drop span { position:absolute; top:-11px; background:var(--notible-surface); border:1px solid var(--notible-accent); padding:1px 6px; border-radius:6px; white-space:nowrap; }
+.ri-docs .ri-scroll [aria-grabbed=true] { opacity:.4; }
+@media (prefers-reduced-motion:no-preference) { .ri-docs .ri-entry { transition:translate .13s ease; } }
 .ri-docs [data-missing=yes], .ri-docs [data-missing=yes] .rp-note { color: var(--notible-danger); border-color: currentColor; }
 .ri-docs details summary { cursor: pointer; font-size: 12px; }
 .ri-docs .reportit-chip { white-space: normal; overflow-wrap: anywhere; }
@@ -2062,7 +2267,16 @@ const styles = `
 .reportit-pickrow:hover .reportit-move,
 .reportit-pickrow:focus-within .reportit-move { opacity: 1; }
 .reportit-move:disabled { opacity: .3; cursor: default; }
-.reportit-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ri-results { min-width:0; border:1px solid var(--notible-border); border-radius:12px; overflow:hidden; }
+.reportit-shell .ri-results .reportit-list { border:0; border-radius:0; }
+.reportit-filters { display:flex; align-items:center; gap:8px; padding:6px 10px 6px 16px; border-bottom:1px solid var(--notible-border); color:var(--notible-muted); }
+.reportit-filters:focus-within { box-shadow:inset 0 -2px var(--notible-accent); }
+.reportit-filters input.reportit-search { flex:1; border:0; background:transparent; padding:0 4px; font-size:14px; outline:none; }
+.reportit-filters .ri-filter-button { display:grid; place-items:center; width:34px; height:34px; border:0; border-radius:7px; color:inherit; background:transparent; cursor:pointer; }
+.ri-filter-button:hover, .ri-filter-button.ri-active, .reportit-filters:has(:popover-open) .ri-filter-button { background:var(--notible-hover); color:var(--notible-accent); }
+.ri-search-menu { position:fixed; inset:auto; margin:0; box-sizing:border-box; width:min(300px,90vw); padding:14px; border:1px solid var(--notible-border); border-radius:12px; background:var(--notible-raised,var(--notible-surface)); color:var(--notible-text); box-shadow:0 10px 32px #0002; }
+.ri-search-menu:popover-open { display:grid; gap:12px; }
+.ri-search-menu .reportit-select-all { border:0; border-top:1px solid var(--notible-border); font-size:14px; padding:12px 0 0; }
 .reportit-typechips { display: flex; flex-wrap: wrap; gap: 6px; }
 .reportit-chip { border: 1px solid var(--notible-border); border-radius: 7px; background: transparent; color: var(--notible-muted); font: inherit; font-size: 12px; padding: 3px 9px; cursor: pointer; }
 .reportit-chip:hover { border-color: var(--notible-accent); color: var(--notible-text); }
@@ -2074,7 +2288,7 @@ const styles = `
    themed Select (context.ui.mountSelect), not a native select — this
    wrapper just sizes the mount point, the control paints itself. */
 .reportit-select-mount { min-width: 140px; }
-.reportit-filters > .reportit-select-mount { flex: 1; }
+
 .reportit-title-input { min-height: 36px; box-sizing: border-box; }
 .reportit-list { display: flex; flex-direction: column; gap: 2px; max-height: 46vh; overflow-y: auto; border: 1px solid var(--notible-border-subtle, var(--notible-border)); border-radius: 8px; padding: 4px; }
 .reportit-poolrow { display: flex; align-items: center; gap: 8px; padding: 9px 6px; border-radius: 6px; cursor: pointer; }
@@ -2099,6 +2313,12 @@ const styles = `
 .reportit-logo-status { font-size: 11px; color: var(--notible-muted); }
 .reportit-logo-preview { max-height: 26px; max-width: 90px; object-fit: contain; border: 1px solid var(--notible-border-subtle, var(--notible-border)); border-radius: 4px; }
 .reportit-preview-wrap { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ri-zoom { display:flex; gap:4px; align-items:center; }
+.ri-zoom .ri-document-menu { width:150px; max-height:50vh; overflow:auto; }
+.ri-zoom .ri-document-menu button.reportit-chip:last-child { color:inherit; }
+.ri-zoom-menu button.reportit-chip[aria-current=true] { color:var(--notible-accent); font-weight:600; }
+.ri-zoom-menu button.reportit-chip[aria-current=true]::after { content:"✓"; margin-left:auto; }
+.ri-zoom-menu button.reportit-chip { display:flex; }
 .reportit-preview-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .ri-pages { display: flex; min-width: 0; gap: 14px; }
 .ri-pages .reportit-preview { flex: 1; min-width: 0; }
@@ -2150,9 +2370,14 @@ const styles = `
 .ri-heading .ri-picker.reportit-chip { min-height:36px; padding:0 12px 0 14px; font-size:14px; }
 .ri-heading .ri-picker:hover { background:var(--notible-hover); }
 .ri-picker svg { width:16px; height:16px; color:var(--notible-muted); }
-.ri-manage summary { list-style:none; display:grid; place-items:center; width:36px; height:36px; border-radius:8px; cursor:pointer; color:var(--notible-muted); }
-.ri-manage summary:hover { background:var(--notible-hover); }
-.ri-manage[open] { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.ri-manage > button.reportit-chip { width:36px; height:36px; padding:0; background:transparent; border:0; }
+.ri-document-menu { position:fixed; inset:auto; margin:0; width:205px; padding:5px; background:var(--notible-raised,var(--notible-surface)); color:var(--notible-text); border:1px solid var(--notible-border); border-radius:10px; box-shadow:0 10px 32px #0002; }
+.ri-document-menu:popover-open { display:grid; }
+.ri-document-menu .rp-note { padding:8px; white-space:normal; }
+.ri-document-menu button.reportit-chip { border:0; background:transparent; text-align:left; justify-content:start; padding:8px 12px; }
+.ri-document-menu button.reportit-chip:hover, .ri-document-menu button.reportit-chip:focus-visible { background:var(--notible-hover); }
+.ri-document-menu button.reportit-chip:last-child { color:var(--notible-danger); }
+.ri-hidden-summary { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 
 /* Side nav, as Settings: Find a setting with its Ctrl K hint, icon + name, active outlined. */
 .ri-nav { display:flex; flex-direction:column; gap:2px; min-width:0; }
@@ -2249,6 +2474,7 @@ const styles = `
 .ri-pane > .reportit-bulkrow > .ri-switch.reportit-chip { width:auto; flex:1; padding:0; background:transparent; }
 .ri-pane.ri-profile { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); align-items:start; gap:24px 32px; padding:0; border:0; }
 .ri-pane.ri-profile > .reportit-col { display:flex; flex-direction:column; align-items:stretch; justify-content:start; gap:0; min-height:0; border:0; }
+.ri-choice[aria-pressed=false] .ri-choice-name { color:var(--notible-muted); text-decoration:line-through; }
 .ri-profile .ri-rule-group { margin:22px 0 10px; font-size:15px; font-weight:650; color:var(--notible-text); }
 .ri-profile .ri-rule-menu > .ri-rule-group:first-child { margin-top:0; }
 .ri-profile .ri-card.reportit-typechips { display:flex; flex-direction:column; flex-wrap:nowrap; gap:0; }
@@ -2296,6 +2522,7 @@ const styles = `
   .ri-pane.ri-profile { grid-template-columns:minmax(0,1fr); }
   .ri-pane.ri-profile > .reportit-col:last-child { grid-row:1; }
   .ri-docs .ri-note, .ri-docs .ri-entry, .ri-output > *, .ri-card > * { padding-inline:12px; }
+  .ri-docs .ri-scroll { --ri-step:18px; }
   .ri-docs .ri-entry { padding-inline-start:calc(8px + var(--ri-depth, 0) * 18px); }
   .ri-bar { gap:8px; }
 }
@@ -2339,10 +2566,11 @@ const styles = `
 .rp-doc .rp-section-head { margin-bottom: 8mm; }
 .rp-section-type { margin: 2px 0 10px; font-family: system-ui, sans-serif; font-size: 8pt; color: #888; text-transform: lowercase; }
 .rp-section-props { display: flex; flex-wrap: wrap; gap: 3mm 8mm; margin: 0 0 6mm; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 9pt; }
+.rp-section-props > div { max-width:100%; overflow-wrap:anywhere; }
 .rp-section-props dt { margin: 0; color: #888; }
 .rp-section-props dt::after { content: ":"; }
 .rp-section-props dd { margin: 0 0 0 4px; display: inline; color: #333; font-weight: 600; }
-.rp-section-props dt, .rp-section-props dd { display: inline-block; }
+.rp-section-props dt, .rp-section-props dd { display: inline; }
 .rp-body h3 { font-size: 13pt; margin: 16px 0 4px; }
 .rp-body h4 { font-size: 11.5pt; margin: 14px 0 4px; }
 .rp-body h5, .rp-body h6 { font-size: 11pt; margin: 12px 0 4px; }
@@ -2372,6 +2600,12 @@ const styles = `
 .rp-history:not(.rp-tight) > :is(thead,tbody) > tr > :nth-child(-n+3):not(.rp-token) { white-space: nowrap; }
 .rp-table th { font-weight: 600; border-bottom: 1.5px solid #999; }
 .rp-img { display: block; max-width: 100%; max-height: 240mm; width: auto; height: auto; object-fit: contain; margin: 6px 0 12px; }
+.rp-doc .rp-section-head.rp-compact { margin-bottom:5px; }
+.rp-section-head.rp-compact .rp-section-props { margin-bottom:0; }
+.rp-diagram-slice { overflow:hidden; }
+.rp-diagram-columns { display:flex; align-items:start; justify-content:center; gap:8px; }
+.rp-diagram-columns::before { content:"→"; order:1; align-self:end; font:16pt system-ui; }
+.rp-diagram-columns > :last-child { order:2; }
 .rp-diagram { display: block; margin: 6px auto 12px; max-width: 100%; max-height: 230mm; height: auto; object-fit: contain; }
 .rp-img-missing { margin: 6px 0 12px; color: #999; font-style: italic; font-size: 10pt; }
 .rp-rule { border: 0; border-top: 1px solid #ccc; margin: 24px 0; }
@@ -2404,7 +2638,7 @@ export default {
   manifest: {
     id: "notible.reportit",
     name: "ReportIt",
-    version: "0.10.0",
+    version: "0.10.1",
     apiVersion: "1.31",
     description: "Create a quick PDF report or build a reusable document from notes, templates and reader profiles.",
     author: "Notible",
@@ -2972,7 +3206,7 @@ function locate(items, uid) {
   }
 }
 
-function movePlacement(tree, uid, action, target) {
+function movePlacement(tree, uid, action) {
   const found = locate(tree, uid);
   if (!found) return;
   const { items, item, index, parent } = found;
@@ -2986,12 +3220,6 @@ function movePlacement(tree, uid, action, target) {
     const owner = locate(tree, parent.uid);
     dest = owner.items;
     at = owner.index + 1;
-  } else if (action === "drop") {
-    if (target === uid || locate(item.children, target)) return;
-    const to = locate(tree, target);
-    dest = to?.items ?? tree;
-    at = to?.index ?? tree.length;
-    if (dest === items && at > index) at--;
   } else {
     at = index + action;
     if (at < 0 || at >= items.length) return;
@@ -3189,6 +3417,7 @@ export function builderModel(doc, rows, coverLogos, numbers) {
   fields.version = doc.version || fields.history?.at(-1)?.version;
   if (diagnostics.some(d=>d.code !== "mention")) return { diagnostics, blocked: true };
   const result = documentModel(root, notes, { tree, coverLogos });
+  if (result.model && doc.pdfLinks===false) result.model.pdfLinks = false;
   result.diagnostics.push(...diagnostics);
   return result;
 }
@@ -3315,7 +3544,7 @@ export function documentPanel(context, pool) {
   const filters = new Map(), list = col(), tree = col();
   list.classList.add("ri-scroll");
   tree.classList.add("ri-scroll");
-  let notes, lookup, doc, key, version, records, confirming, describe, failed, disposed;
+  let notes, lookup, doc, key, version, records, describe, failed, disposed;
   const uid = () => crypto.randomUUID();
   const updateNotes = rows => {
     pool = rows;
@@ -3361,7 +3590,7 @@ export function documentPanel(context, pool) {
       key = id;
       failed = false;
       editor.inert = library.inert = options.inert = false;
-      confirming = describe = null;
+      describe = null;
       diagnostics.replaceChildren();
       status.replaceChildren();
       if (initial) await save();
@@ -3382,48 +3611,146 @@ export function documentPanel(context, pool) {
       if (!disposed) render();
     } catch (e) { status.textContent = String(e); }
   }
-  function add(note, before) {
+  function add(note) {
     if (describe === "history") { doc.historyId = note.id; describe = null; }
-    else if (describe) {
-      describe.noteId = note.id;
-      describe = null;
-    } else {
-      const to = locate(doc.items, before);
-      (to?.items ?? doc.items).splice(to?.index ?? doc.items.length, 0,
-        { uid: uid(), noteId: note.id, label: note.title, children: [] });
+    else if (describe) { describe.noteId = note.id; describe = null; }
+    else {
+      const item = placement(note);
+      doc.items.push(item);
+      return changed(item.uid);
     }
     changed();
   }
-  // WebView2 handles native file drops. Use pointer capture for internal moves.
+  function placement(note) {
+    return { uid: uid(), noteId: note.id, label: note.title, children: [] };
+  }
+  // Compute destinations after removing the moving subtree. At an edge,
+  // walk up from the previous row until the requested level is reached.
   function dragFrom(node, payload) {
     node.onpointerdown = e => {
       if (e.button || !e.isPrimary || e.target.closest("button,input,summary")) return;
       e.preventDefault();
       node.setPointerCapture(e.pointerId);
-      let over;
-      const reset = () => {
-        if (over) delete over.dataset.over;
-        node.onpointermove = node.onpointerup = node.onlostpointercapture = null;
+      const moving = payload.note ? placement(payload.note) : locate(doc.items,payload.uid).item;
+      let ghost, line, frame, target, pointer, rows, step;
+      const excludedRows = [];
+      function reset() {
+        cancelAnimationFrame(frame);
+        ghost?.remove();
+        line?.remove();
+        for (const r of rows ?? []) r.node.style.translate = "";
+        node.onpointermove = node.onpointerup = node.onlostpointercapture = node.onpointercancel = null;
         node.removeAttribute("aria-grabbed");
-      };
-      node.onlostpointercapture = reset;
-      node.onpointermove = move => {
-        if (Math.hypot(e.clientX - move.clientX, e.clientY - move.clientY) < 5) return;
+      }
+      function start() {
         node.setAttribute("aria-grabbed","true");
-        if (over) delete over.dataset.over;
-        over = document.elementFromPoint(move.clientX, move.clientY)?.closest("[data-drop-before]");
-        if (!tree.contains(over)) { over = null; return; }
-        over.dataset.over = "yes";
+        ghost = node.cloneNode(true);
+        ghost.inert = true;
+        ghost.classList.add("ri-floating");
+        ghost.style.width = node.getBoundingClientRect().width + "px";
+        ghost.setAttribute("aria-hidden","true");
+        line = el("span",{className:"ri-drop"});
+        panel.append(ghost,line);
+        const entries = [...tree.querySelectorAll(".ri-entry")];
+        let index = 0;
+        rows = [];
+        function visit(items,parent,skip) {
+          for (const item of items) {
+            const row = {node:entries[index++],item,parent,depth:parent ? parent.depth+1 : 0};
+            const excluded = skip || item === moving;
+            if (excluded) excludedRows.push(row.node);
+            else rows.push(row);
+            visit(item.children,row,excluded);
+          }
+        }
+        visit(doc.items,null,false);
+        step = parseFloat(getComputedStyle(tree).getPropertyValue("--ri-step")) || 22;
+      }
+      function preview() {
+        const {clientX:x,clientY:y} = pointer;
+        ghost.style.left = x+14+"px";
+        ghost.style.top = y+14+"px";
         const box = tree.getBoundingClientRect();
-        if (move.clientY < box.top + 28) tree.scrollTop -= 14;
-        if (move.clientY > box.bottom - 28) tree.scrollTop += 14;
+        const inside = x>=box.left && x<=box.right && y>=box.top && y<=box.bottom;
+        if (!inside || excludedRows.some(n=>{
+          const rect = n.getBoundingClientRect();
+          return y>=rect.top && y<rect.bottom;
+        })) {
+          target = null;
+          line.hidden = true;
+          for (const r of rows) r.node.style.translate = "";
+          return;
+        }
+        // offsetTop is independent of the animated gap.
+        const origin = box.top + tree.clientTop - tree.scrollTop;
+        let gap = rows.findIndex(r=>origin+r.node.offsetTop+r.node.offsetHeight*.75>y);
+        if (gap<0) gap = rows.length;
+        const hit = rows[gap];
+        let parent;
+        const end = tree.querySelector('[data-drop-before=""]');
+        if (hit && y>=origin+hit.node.offsetTop+hit.node.offsetHeight*.25) {
+          parent = hit;
+          gap++;
+        } else if (y<origin+end.offsetTop) {
+          const depth = Math.max(0,Math.round((x-box.left-18)/step));
+          parent = rows[gap-1];
+          while (parent && parent.depth>=depth) parent = parent.parent;
+        }
+        // An ancestor-level insertion must follow all its descendants.
+        while (gap<rows.length && rows[gap].depth>(parent ? parent.depth+1 : 0)) gap++;
+        const before = rows[gap];
+        const dest = parent?.item.children ?? doc.items;
+        const at = before && before.parent?.item === parent?.item ? dest.indexOf(before.item) : dest.length;
+        if (target?.dest === dest && target.at === at) return;
+        target = {dest,at,anchor:before?.node ?? end};
+        const copy = structuredClone(doc.items);
+        const old = locate(copy,moving.uid);
+        if (old) old.items.splice(old.index,1);
+        const siblings = parent ? locate(copy,parent.item.uid).item.children : copy;
+        const index = at - Number(dest.slice(0,at).includes(moving));
+        siblings.splice(index,0,moving);
+        const labels = new Map();
+        builderModel({...doc,items:copy},[...lookup.values()],[],labels);
+        line.replaceChildren(el("span",{textContent:"→ " + (labels.get(moving.uid) || "–")}));
+        line.hidden = false;
+        line.style.left = box.left+12+(parent ? (parent.depth+1)*step : 0)+"px";
+        line.style.right = innerWidth-box.right+12+"px";
+        rows.forEach((r,i)=>r.node.style.translate = i>=gap ? "0 14px" : "");
+      }
+      function tick() {
+        if (!node.isConnected) return reset();
+        const b = tree.getBoundingClientRect(), {clientX:x,clientY:y} = pointer;
+        if (x>=b.left && x<=b.right && y>=b.top && y<=b.bottom) {
+          const delta = y<b.top+28 ? -8 : y>b.bottom-28 ? 8 : 0;
+          if (delta) { tree.scrollTop += delta; preview(); }
+        }
+        if (target) {
+          const top = b.top+tree.clientTop+target.anchor.offsetTop-tree.scrollTop;
+          line.style.top = Math.min(b.bottom-10,Math.max(b.top+10,top))+"px";
+          line.hidden = false;
+        }
+        frame = requestAnimationFrame(tick);
+      }
+      node.onlostpointercapture = node.onpointercancel = reset;
+      node.onpointermove = move => {
+        pointer = move;
+        if (!ghost) {
+          if (Math.hypot(e.clientX-move.clientX,e.clientY-move.clientY)<5) return;
+          start();
+          frame = requestAnimationFrame(tick);
+        }
+        preview();
       };
       node.onpointerup = () => {
         reset();
-        if (!over) return;
-        const before = over.dataset.dropBefore;
-        if (payload.note) add(payload.note, before);
-        else { movePlacement(doc.items, payload.uid, "drop", before); changed(); }
+        if (!target) return;
+        if (payload.note && describe) return add(payload.note);
+        const {dest,at} = target;
+        const old = locate(doc.items,moving.uid);
+        const index = at - Number(dest.slice(0,at).includes(moving));
+        if (old) old.items.splice(old.index,1);
+        dest.splice(index,0,moving);
+        changed(moving.uid,true);
       };
     };
   }
@@ -3475,7 +3802,22 @@ export function documentPanel(context, pool) {
     if(describe) library.prepend(hint(describe==="history"?t("Choose the history note"):t("Choose a description note")));
     drawList();
   }
-  function changed() { render(); void save(); }
+  function changed(focusId, settle = false) {
+    const positions = [list,tree];
+    for (let p = panel; p; p = p.parentElement) positions.push(p);
+    const scroll = positions.map(p=>[p,p.scrollLeft,p.scrollTop]);
+    render();
+    for (const [p,x,y] of scroll) { p.scrollLeft=x; p.scrollTop=y; }
+    const entry = focusId && [...tree.children].find(n=>n.dataset.dropBefore===focusId);
+    if (entry) {
+      entry.querySelector("summary").focus({preventScroll:true});
+      const b = tree.getBoundingClientRect(), r = entry.getBoundingClientRect();
+      tree.scrollTop += Math.min(0,r.top-b.top) || Math.max(0,r.bottom-b.bottom);
+      if (settle && !matchMedia("(prefers-reduced-motion: reduce)").matches)
+        entry.animate([{transform:"translateY(-5px)",opacity:.65},{transform:"none",opacity:1}],{duration:160});
+    }
+    void save();
+  }
   // Templates and profiles belong to the same optimistic revision as their
   // placements. A profile can never read a half-updated set of row ids.
   const expanded = new Set();
@@ -3596,8 +3938,11 @@ export function documentPanel(context, pool) {
     if (!found.size) chips.append(hint(t("None of the notes in this document have a property.")));
     box.append(chips);
   }
-  // NO-390 PROFILE-TOGGLES: every rule is one switch row in its group, on when the
-  // profile uses it, with its match count. Turning it off removes the rule.
+  function blockLabels() {
+    return {code:t("Code blocks"),mermaid:t("Mermaid diagrams"),compare:t("Code comparison"),query:t("Live lists"),
+      image:t("Images"),quote:t("Quotes"),divider:t("Dividers"),table:t("Markdown tables"),task:t("Task lists"),columns:t("Columns")};
+  }
+  // Existing documents store exclusions. Only the displayed state is inverted.
   function drawProfiles(rulesBox, box, catalog, sources) {
     const card = el("div",{className:"ri-card"},[profileRow]);
     box.append(label(t("Active profile")),card);
@@ -3607,35 +3952,36 @@ export function documentPanel(context, pool) {
       doc.profile=id; changed();
     }});
     const active = doc.profile && doc.profiles[doc.profile];
+    rulesBox.append(label(t("What readers of this profile see")));
     if (!active) {
       card.append(add);
       box.append(hint(t("Hide rows, headings, notes, properties or block types for selected readers.")),hint(t("Full shows everything.")));
-      rulesBox.append(label(t("Hiding rules")),hint(t("Choose or create a profile to hide content from its readers.")));
-      return;
-    }
-    const name = input(t("Profile name"),active.name);
-    name.oninput = () => { active.name=name.value; };
-    name.onchange = () => { void save(); mountProfile(); };
-    const nameRow = row(hint(t("Name")),name);
-    nameRow.classList.add("ri-select-row");
-    const remove = el("button",{type:"button",className:"ri-add-row ri-danger",textContent:t("Remove profile"),
-      onclick:()=>{delete doc.profiles[doc.profile];doc.profile="";changed();}});
-    card.append(nameRow,add,remove);
-    box.append(hint(t("Hide rows, headings, notes, properties or block types for selected readers.")));
-    if (active.legacy) {
-      const labels = new Set([...catalog.labels,...active.allow]);
-      const chips = el("div",{className:"reportit-typechips"});
-      for (const value of labels) {
-        const chip = button(value,()=>{
-          active.allow = active.allow.includes(value) ? active.allow.filter(v=>v!==value) : [...active.allow,value];
-          changed();
-        });
-        chip.dataset.on = active.allow.includes(value) ? "yes":"no";
-        chips.append(chip);
+      rulesBox.append(hint(t("Choose or create a profile to hide content from its readers.")));
+    } else {
+      const name = input(t("Profile name"),active.name);
+      name.oninput = () => { active.name=name.value; };
+      name.onchange = () => { void save(); mountProfile(); };
+      const nameRow = row(hint(t("Name")),name);
+      nameRow.classList.add("ri-select-row");
+      const remove = el("button",{type:"button",className:"ri-add-row ri-danger",textContent:t("Remove profile"),
+        onclick:()=>{delete doc.profiles[doc.profile];doc.profile="";changed();}});
+      card.append(nameRow,add,remove);
+      box.append(hint(t("Hide rows, headings, notes, properties or block types for selected readers.")));
+      if (active.legacy) {
+        const labels = new Set([...catalog.labels,...active.allow]);
+        const chips = el("div",{className:"reportit-typechips"});
+        for (const value of labels) {
+          const chip = button(value,()=>{
+            active.allow = active.allow.includes(value) ? active.allow.filter(v=>v!==value) : [...active.allow,value];
+            changed();
+          });
+          chip.dataset.on = active.allow.includes(value) ? "yes":"no";
+          chips.append(chip);
+        }
+        box.append(chips);
       }
-      box.append(chips);
     }
-    const rules = active.rules ??= [];
+    const rules = active ? (active.rules ??= []) : [];
     const placed = [];
     function collect(items) {
       for (const item of items) {
@@ -3646,18 +3992,17 @@ export function documentPanel(context, pool) {
     collect(doc.items);
     const byId = new Map(sources.map(n=>[n.id,n]));
     const targets = placed.map(id=>byId.get(id)).filter(Boolean);
-    const blockNames = {code:t("Code blocks"),mermaid:t("Mermaid diagrams"),compare:t("Code comparison"),query:t("Live lists"),
-      image:t("Images"),quote:t("Quotes"),divider:t("Dividers"),table:t("Markdown tables"),task:t("Task lists"),columns:t("Columns")};
+    const blockNames = blockLabels();
     const fieldNames = documentPropertyKeys(targets);
     // A custom property's own label; plain props keep their saved name.
     const customLabel = name => targets.flatMap(n => Array.isArray(n.fields._customFields) ? n.fields._customFields : [])
       .find(f => f?.key === name && typeof f.label === "string" && f.label.trim())?.label ?? name;
     const labelOf = r => {
-      if (r.type==="heading") return t("Hide heading") + " · " + r.name;
-      if (r.type==="property") return t("Hide note") + " · " + customLabel(r.name) + " = " + r.value;
-      if (r.type==="block") return t("Hide blocks") + " · " + (blockNames[r.block] ?? r.block) + (r.lang ? " · " + r.lang : "");
-      if (r.type==="field") return t("Hide property") + " · " + (fieldNames.get(r.name) ?? propLabelOf(r.name));
-      return t("Hide row") + " · " + r.kind + " · " + (doc.layouts?.[r.kind]?.rows.find(f=>f.id===r.id)?.label ?? r.label);
+      if (r.type==="heading") return t("Heading") + " · " + r.name;
+      if (r.type==="property") return t("Note") + " · " + customLabel(r.name) + " = " + r.value;
+      if (r.type==="block") return t("Blocks") + " · " + (blockNames[r.block] ?? r.block) + (r.lang ? " · " + r.lang : "");
+      if (r.type==="field") return t("Property") + " · " + (fieldNames.get(r.name) ?? propLabelOf(r.name));
+      return t("Row") + " · " + r.kind + " · " + (doc.layouts?.[r.kind]?.rows.find(f=>f.id===r.id)?.label ?? r.label);
     };
     // Heading rules match across spelling variants, so they share one switch.
     const keyOf = r => r.type==="heading" ? "heading:" + headingKey(r.name) : labelOf(r);
@@ -3691,7 +4036,7 @@ export function documentPanel(context, pool) {
     for (const source of sources) for (const [name,raw] of Object.entries(source.fields)) if (!internalField(name))
       for (const value of Array.isArray(raw)?raw:[raw]) if (["number","boolean","string"].includes(typeof value))
         offer({type:"property",name,value:String(value)});
-    // Rules whose target left the document stay listed, on, so they can be turned off.
+    // Rules whose target left the document remain available to switch back on.
     for (const rule of activeKeys.values()) offer(rule);
     // NO-388 RULE-GROUPS: three labelled groups. Block rows show their short name;
     // the accessible name keeps the full rule label.
@@ -3705,15 +4050,17 @@ export function documentPanel(context, pool) {
       for (const [key,rule] of members) {
         const full = labelOf(rule);
         const shown = rule.type === "block" ? (blockNames[rule.block] ?? rule.block) + (rule.lang ? " · " + rule.lang : "") : full;
-        const on = activeKeys.has(key);
+        const inherited = rule.type==="block" && rule.lang && activeKeys.has(keyOf({type:"block",block:rule.block}));
+        const on = !inherited && !activeKeys.has(key);
         const count = counts(rule);
         const matches = hint(count === 1 ? t("{count} match",{count}) : t("{count} matches",{count}));
         if (!count) matches.dataset.empty = "yes";
         const line = el("button",{type:"button",className:"reportit-chip ri-switch ri-choice",title:full,ariaLabel:full,onclick:()=>{
-          if (on) active.rules = rules.filter(r => keyOf(r) !== key);
+          if (!on) active.rules = rules.filter(r => keyOf(r) !== key);
           else rules.push(rule);
           changed();
         }},[el("span",{className:"ri-choice-name",textContent:shown}),matches]);
+        line.disabled = !active || !!inherited;
         line.setAttribute("aria-pressed",String(on));
         line.dataset.on = on ? "yes" : "no";
         list.append(line);
@@ -3731,6 +4078,14 @@ export function documentPanel(context, pool) {
     const depth = doc.depth ?? 12;
     const setDepth = n => { doc.depth = Math.min(12, Math.max(1,n)); changed(); };
     group.append(row(hint(t("Contents depth")),button("−",()=>setDepth(depth-1)),hint(String(depth)),button("+",()=>setDepth(depth+1))));
+    if (view===4) {
+      const links = toggleButton(t("Clickable contents in PDF"),doc.pdfLinks!==false,()=>{
+        doc.pdfLinks = doc.pdfLinks===false; changed();
+      });
+      links.classList.add("ri-switch");
+      links.textContent=t("Clickable contents in PDF");
+      group.append(row(links));
+    }
     const names = {cover:t("Cover"),contents:t("Contents"),history:t("Change history"),body:t("Body")};
     const order = doc.order ??= [...documentParts];
     doc.omit ??= [];
@@ -3785,7 +4140,7 @@ export function documentPanel(context, pool) {
       }
       const controls = row();
       for (const [glyph, action, name] of [["↑",-1,t("Move up")],["↓",1,t("Move down")],["→","indent",t("Indent")],["←","outdent",t("Outdent")]]) {
-        controls.append(button(glyph, () => { movePlacement(doc.items,item.uid,action); changed(); }, name));
+        controls.append(button(glyph, () => { movePlacement(doc.items,item.uid,action); changed(item.uid); }, name));
       }
       const numbered = num == null ? item.numbered !== false : !!num;
       const toggle = button(numbered ? t("Numbered") : t("Unnumbered"), () => { item.numbered = !numbered; changed(); });
@@ -3800,7 +4155,7 @@ export function documentPanel(context, pool) {
         describe = describe === item ? null : item; render();
       }));
       if (item.chapter && item.noteId) controls.append(button(t("Detach"), () => { delete item.noteId; changed(); }));
-      controls.append(button("×", () => { items.splice(index,1,...item.children); describe = null; changed(); }, t("Remove placement")));
+      controls.append(button("×", () => { items.splice(index,1,...item.children); describe = null; changed((items[index] ?? items[index-1])?.uid); }, t("Remove placement")));
       for(const b of controls.children) if(b.textContent.length===1) b.textContent=b.title;
       const menu=el("details",{className:"ri-actions"},[el("summary",{textContent:"⋯",ariaLabel:t("Actions")}),controls]);
       menu.onkeydown=e=>{if(e.key==="Escape"){menu.open=false;menu.firstChild.focus();}};
@@ -3894,20 +4249,56 @@ export function documentPanel(context, pool) {
     const documentsButton=button(t("Documents"), async () => { await pending; if (!failed) void open(null); });
     documentsButton.classList.add("ri-picker");
     documentsButton.append(icon("chevron"));
-    const tools = row(documentsButton,
-      button(t("Duplicate"), () => create({...structuredClone(doc), importId:undefined, title: doc.title + " · " + t("Copy")})),
-      button(t("Delete"), () => { confirming = true; render(); }));
-    const manage=el("details",{className:"ri-manage"},[el("summary",{textContent:"⋯",ariaLabel:t("Actions")}),...Array.from(tools.children).slice(1)]);
-    tools.append(manage);
-    if (confirming) tools.replaceChildren(hint(t("Delete this document? Notes stay unchanged.")),
-      button(t("Cancel"), () => { confirming = false; render(); }),
-      button(t("Delete document"), async () => {
-        panel.inert = true;
-        await write(async () => { await data.delete(key,{expectedVersion:version}); records.delete(key); if(doc.importId) imported.delete(doc.importId); });
-        panel.inert = false;
-        if (!failed) await open(null);
-      }));
-    const chapter = button(t("+ Add chapter"), () => { doc.items.push({uid:uid(),chapter:true,label:t("Chapter"),children:[]}); changed(); });
+    const trigger = button("⋯",()=>{},t("Actions"));
+    const menu = el("div",{className:"ri-document-menu",popover:"auto"});
+    const manage = el("div",{className:"ri-manage"},[trigger,menu]);
+    const tools = row(documentsButton,manage);
+    trigger.popoverTargetElement = menu;
+    function closeMenu() {
+      menu.hidePopover();
+      trigger.focus({preventScroll:true});
+    }
+    const rename = button(t("Rename"),()=>{
+      closeMenu();
+      if (view) navigate(0);
+      panel.querySelector(".ri-title").select();
+    });
+    const duplicate = button(t("Duplicate"),()=>{
+      closeMenu();
+      void create({...structuredClone(doc), importId:undefined, title:doc.title+" · "+t("Copy")});
+    });
+    const remove = button(t("Delete"),()=>{
+      const cancel = button(t("Cancel"),closeMenu);
+      menu.replaceChildren(hint(t("Delete this document? Notes stay unchanged.")),cancel,
+        button(t("Delete document"), async () => {
+          closeMenu();
+          panel.inert = true;
+          await write(async () => { await data.delete(key,{expectedVersion:version}); records.delete(key); if(doc.importId) imported.delete(doc.importId); });
+          panel.inert = false;
+          if (!failed) await open(null);
+        }));
+      cancel.focus();
+    });
+    menu.onbeforetoggle = event=>{
+      if (event.newState !== "open") return;
+      panel.querySelectorAll("details[open].ri-actions").forEach(d=>d.open=false);
+      menu.replaceChildren(rename,duplicate,remove);
+    };
+    keepPlaced(menu,()=>{
+      const rect = trigger.getBoundingClientRect();
+      menu.style.right = Math.max(8,innerWidth-rect.right)+"px";
+      menu.style.top = Math.min(innerHeight-190,rect.bottom+5)+"px";
+    });
+    menu.ontoggle = ()=>{ if (menu.matches(":popover-open")) rename.focus(); };
+    menu.onkeydown = e=>{
+      if (e.key==="Escape") { e.preventDefault(); closeMenu(); }
+      if (["ArrowDown","ArrowUp"].includes(e.key)) {
+        e.preventDefault();
+        const buttons = [...menu.querySelectorAll("button")];
+        buttons[(buttons.indexOf(e.target)+(e.key==="ArrowDown"?1:-1)+buttons.length)%buttons.length].focus();
+      }
+    };
+    const chapter = button(t("+ Add chapter"), () => { doc.items.push({uid:uid(),chapter:true,label:t("Chapter"),children:[]}); changed(doc.items.at(-1).uid); });
     tree.replaceChildren();
     numbers.clear();
     numbering.clear();
@@ -3938,6 +4329,20 @@ export function documentPanel(context, pool) {
         [el("span",{textContent:t("Properties")}),el("span",{className:"ri-pill"},[textNode(valueText),icon("next")])]);
       profileRow.classList.add("ri-select-row");
       const output=col(profileRow,propertiesRow,contents);
+      const profile = doc.profiles[doc.profile];
+      if (profile?.rules?.length) {
+        const blocks = blockLabels();
+        const hidden = profile.rules.map(r=>{
+          if (r.type==="block") return [blocks[r.block] ?? r.block,r.lang].filter(Boolean).join(" · ");
+          if (r.type==="field") return placedFields.get(r.name) ?? propLabelOf(r.name);
+          if (r.type==="property") return (placedFields.get(r.name) ?? r.name)+" = "+r.value;
+          return r.name ?? r.label ?? r.kind;
+        });
+        const summary = hint(t("{profile} hides {items}",{profile:profile.name,items:hidden.join(", ")}));
+        summary.classList.add("ri-hidden-summary");
+        summary.title = summary.textContent;
+        profileRow.after(summary);
+      }
       output.classList.add("ri-output");
       chapter.className="ri-add-row";
       tree.append(chapter);
