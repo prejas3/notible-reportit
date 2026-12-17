@@ -320,7 +320,7 @@ assert.ok(source.includes("readTags(o.props)"), "pool rows carry their tags, rea
 // not a native <select> (which looks like a bare browser control, not the
 // app's own nb-select dropdowns)
 assert.ok(!/el\("select"/.test(source), "no native <select> is built by hand anymore");
-assert.ok((source.slice(0, source.indexOf("function settingsEditor(")).match(/context\.ui\.mountSelect\(/g) || []).length === 4, "container, tag, page flow and footer-alignment each mount the themed Select");
+assert.ok((source.slice(0, source.indexOf("function settingsEditor(")).match(/context\.ui\.mountSelect\(/g) || []).length === 4, "container, tag, footer alignment and reader profile each mount the themed Select");
 assert.ok(source.includes("for (const control of mountedControls) control.dispose()"), "mounted Select controls are disposed with the surface");
 
 // --- drag auto-scroll: dragging toward the pick list's edge scrolls it,

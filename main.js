@@ -1102,6 +1102,58 @@ function formatDate(date) {
   }
 }
 
+// NO-390: line icons for the side nav and the outlined mark beside each view's title.
+const ICONS = {
+  note: "M5 2h9l5 5v15H5zM14 2v6h5M9 12h6M9 16h6",
+  outline: "M8 5h13M8 12h13M8 19h13M3 5h1M3 12h1M3 19h1",
+  profiles: "M4 21v-3q0-5 8-5t8 5v3M16 6a4 4 0 1 1-8 0 4 4 0 1 1 8 0",
+  properties: "M3 3h9l10 10-9 9L3 12zM8 8h1",
+  templates: "M3 4h18v16H3zM3 10h18M10 10v10",
+  cover: "M2 4l10 2 10-2v15l-10 2-10-2zM12 6v15",
+  history: "M3 12a9 9 0 1 0 3-7L3 8M3 3v5h5M12 7v6l4 2",
+  quick: "M13 2L4 14h7l-1 8 9-12h-7z",
+  search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM21 21l-5-5",
+  chevron: "M6 9l6 6 6-6",
+  next: "M9 6l6 6-6 6",
+  back: "M19 12H5M12 19l-7-7 7-7",
+};
+const DOC_ICONS = ["cover","profiles","properties","templates","cover","history"];
+const QUICK_ICONS = ["outline","templates","cover"];
+const NAV_ICONS = ["outline","profiles","properties","templates","cover","history"];
+function icon(name, className = "ri-icon") {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg","svg");
+  svg.setAttribute("viewBox","0 0 24 24");
+  svg.setAttribute("aria-hidden","true");
+  svg.setAttribute("class",className);
+  const path = document.createElementNS(svg.namespaceURI,"path");
+  path.setAttribute("d",ICONS[name]);
+  svg.append(path);
+  return svg;
+}
+// The outlined icon box beside a view's title, as in Notible Settings.
+function mark(name) { return el("span",{className:"ri-mark"},[icon(name)]); }
+
+function navigation(names, active, choose) {
+  const search = el("input",{className:"reportit-search",placeholder:t("Find a setting"),ariaLabel:t("Find a setting")});
+  const find = el("div",{className:"ri-find"},[icon("search"),search,el("kbd",{textContent:"Ctrl K",ariaHidden:"true"})]);
+  const nav = el("nav",{className:"ri-nav"},[find]);
+  const icons = names.length===3 ? QUICK_ICONS : NAV_ICONS;
+  names.forEach((name,i)=>{
+    const button = el("button",{type:"button",className:"reportit-chip",onclick:()=>choose(i)});
+    button.append(icon(icons[i]),name);
+    button.setAttribute("aria-current",String(active===i));
+    nav.append(button);
+  });
+  search.oninput=()=>{
+    for(const b of nav.querySelectorAll("button")) b.hidden=!b.textContent.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase());
+  };
+  search.onkeydown=e=>{
+    if(e.key==="Enter") nav.querySelector("button:not([hidden])")?.click();
+    if(e.key==="Escape"){search.value="";search.oninput();}
+  };
+  return nav;
+}
+
 function mountSurface(context, { container }) {
   const root = el("div", { className: "reportit" });
   root.append(el("style", { textContent: styles }));
@@ -1200,7 +1252,7 @@ function mountSurface(context, { container }) {
         coverLogos: [...coverLogos],
         pageFlow,
         footerAlign: footerAlignValue,
-        pageNumbers: pageNumbers.checked,
+        pageNumbers: numberPages,
         types: [...filters.types],
         container: filters.container,
         search: filters.search,
@@ -1333,8 +1385,8 @@ function mountSurface(context, { container }) {
     // --- pick column
     const pickCount = el("span", { className: "reportit-count" });
     pickCol.append(el("h3", { className: "reportit-col-head" }, [textNode(t("Report details")), pickCount]));
-    const titleInput = el("input", { className: "reportit-title-input", type: "text", placeholder: t("Report title (required)"), value: typeof mem.title === "string" ? mem.title : "" });
-    const descInput = el("textarea", { className: "reportit-desc-input", placeholder: t("Short description (optional)"), rows: 2 });
+    const titleInput = el("input", { className: "reportit-title-input", type: "text", value: typeof mem.title === "string" ? mem.title : "" });
+    const descInput = el("textarea", { className: "reportit-desc-input", rows: 2 });
     descInput.value = typeof mem.description === "string" ? mem.description : "";
     descInput.addEventListener("input", saveMemory);
     pickCol.append(titleInput, descInput);
@@ -1348,16 +1400,21 @@ function mountSurface(context, { container }) {
     footerNoteInput.addEventListener("input", saveMemory);
     footerNoteInput.maxLength = 240;
     let pageFlow = mem.pageFlow === "continuous" ? "continuous" : "separate";
-    const flowMount = el("div", { className: "reportit-select-mount" });
-    mountedControls.push(context.ui.mountSelect(flowMount, {
-      value: pageFlow,
-      options: [
-        { value: "separate", label: t("Each note on a new page") },
-        { value: "continuous", label: t("Continuous flow") },
-      ],
-      ariaLabel: t("Page flow"),
-      onChange: (value) => { pageFlow = value; saveMemory(); },
-    }));
+    // The same switch nodes move between Selection and Page layout.
+    function printSwitch(label, initial, change) {
+      const control = el("button", {type:"button", className:"reportit-chip ri-switch", textContent:label});
+      control.setAttribute("aria-pressed", String(initial));
+      control.onclick = () => {
+        const on = control.getAttribute("aria-pressed") !== "true";
+        control.setAttribute("aria-pressed", String(on));
+        change(on);
+        saveMemory();
+      };
+      return control;
+    }
+    const flowSwitch = printSwitch(t("Each note on a new page"), pageFlow === "separate",
+      on => { pageFlow = on ? "separate" : "continuous"; });
+    flowSwitch.title = t("Turn off to let notes flow continuously.");
     let footerAlignValue = mem.footerAlign === "left" ? "left" : "right";
     const footerAlignMount = el("div", { className: "reportit-select-mount" });
     mountedControls.push(context.ui.mountSelect(footerAlignMount, {
@@ -1366,16 +1423,14 @@ function mountSurface(context, { container }) {
       ariaLabel: t("Footer alignment"),
       onChange: (value) => { footerAlignValue = value; saveMemory(); },
     }));
-    const pageNumbers = el("input", { type: "checkbox", className: "nb-check", checked: mem.pageNumbers === true });
-    pageNumbers.addEventListener("change", saveMemory);
-    // Native file inputs render their button/status text in the OS UI language,
-    // not the app's — hide it and drive the visible text ourselves so it stays
-    // in the app's chosen language regardless of Windows locale.
+    let numberPages = mem.pageNumbers === true;
+    const numberSwitch = printSwitch(t("Number pages (including cover)"), numberPages,
+      on => { numberPages = on; });
     const logoInput = el("input", { className: "reportit-logo-input-native", type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", hidden: true });
-    const logoChoose = el("button", { type: "button", className: "reportit-bulk", textContent: t("Choose footer logo") });
+    const logoChoose = el("button", { type: "button", className: "ri-pill", textContent: t("Choose image"), ariaLabel: t("Choose footer logo") });
     const logoStatus = el("span", { className: "reportit-logo-status", textContent: t("No logo chosen") });
     const logoPreview = el("img", { className: "reportit-logo-preview", alt: "", hidden: true });
-    const logoClear = el("button", { type: "button", className: "reportit-bulk", textContent: t("Remove logo"), hidden: true });
+    const logoClear = el("button", { type: "button", className: "ri-pill", textContent: t("Remove logo"), hidden: true });
     logoChoose.addEventListener("click", () => logoInput.click());
     const syncLogo = () => {
       logoPreview.hidden = !footerLogoUri;
@@ -1395,14 +1450,21 @@ function mountSurface(context, { container }) {
       reader.readAsDataURL(file);
     });
     logoClear.addEventListener("click", () => { footerLogoUri = ""; saveMemory(); syncLogo(); });
-    footerFields.append(footerNoteInput, el("div", { className: "reportit-logo-row" }, [logoInput, logoChoose, logoStatus, logoPreview, logoClear]),
-      el("div", { className: "reportit-logo-row" }, [footerAlignMount, el("label", { className: "reportit-option" }, [pageNumbers, textNode(t("Number pages (including cover)"))]) ]));
-    const coverFields = el("details", { className: "reportit-document-options" }, [el("summary", { textContent: t("Cover logos (optional)") })]);
+    // NO-390: the footer is one card of rows, like the cover logos above it.
+    footerFields.append(el("div", { className: "ri-card ri-footer-card" }, [
+      el("div", { className: "reportit-bulkrow" }, [el("span", { textContent: t("Text") }), footerNoteInput]),
+      el("div", { className: "reportit-bulkrow" }, [el("span", { textContent: t("Logo") }), logoInput, logoStatus, logoPreview, logoClear, logoChoose]),
+      el("div", { className: "reportit-bulkrow" }, [el("span", { textContent: t("Footer alignment") }), footerAlignMount]),
+    ]));
+    const logoCard = el("div", { className:"ri-card ri-cover-logos" });
+    const coverFields = el("section", { className:"reportit-col" }, [
+      el("h3", { className:"reportit-col-head", textContent:t("Cover logos (optional)") }), logoCard
+    ]);
     for (const [index, label] of [t("Company logo"), t("Client logo")].entries()) {
       const input = el("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", hidden: true });
-      const choose = el("button", { type: "button", className: "reportit-bulk", textContent: t("Choose {label}", { label }) });
+      const choose = el("button", { type: "button", className: "ri-pill", textContent: t("Choose image"), ariaLabel: t("Choose {label}", { label }) });
       const thumbnail = el("img", { className: "reportit-logo-preview", alt: label });
-      const remove = el("button", { type: "button", className: "reportit-bulk", textContent: t("Remove"), ariaLabel: t("Remove {label}", { label }) });
+      const remove = el("button", { type: "button", className: "ri-pill", textContent: t("Remove"), ariaLabel: t("Remove {label}", { label }) });
       const sync = () => { thumbnail.hidden = remove.hidden = !coverLogos[index]; if (coverLogos[index]) thumbnail.src = coverLogos[index]; };
       choose.addEventListener("click", () => input.click());
       remove.addEventListener("click", () => { coverLogos[index] = ""; sync(); saveMemory(); });
@@ -1415,7 +1477,9 @@ function mountSurface(context, { container }) {
         reader.onerror = () => context.ui.notice(t("Could not read that image."));
         reader.readAsDataURL(file);
       });
-      coverFields.append(el("div", { className: "reportit-logo-row" }, [input, choose, thumbnail, remove]));
+      logoCard.append(el("div", { className:"reportit-bulkrow" }, [
+        el("span", { textContent:label }), input, thumbnail, remove, choose
+      ]));
       sync();
     }
     syncLogo();
@@ -1461,7 +1525,7 @@ function mountSurface(context, { container }) {
       propertyChips,
     ]);
     const pickList = el("div", { className: "reportit-list reportit-picklist" });
-    pickCol.append(el("h3", { className: "reportit-col-head reportit-selection-head", textContent: t("Sections · drag to reorder") }), pickList, flowMount, propertiesDetails, coverFields, footerFields);
+    pickCol.append(el("h3", { className: "reportit-col-head reportit-selection-head", textContent: t("Sections · drag to reorder") }), pickList, propertiesDetails, coverFields, footerFields);
     const generateBtn = el("button", { type: "button", className: "reportit-generate", textContent: t("Generate report") });
     pickCol.append(generateBtn);
     const genNote = el("p", { className: "rp-note" });
@@ -1469,6 +1533,7 @@ function mountSurface(context, { container }) {
 
     titleInput.addEventListener("input", () => { updateGenerateEnabled(); saveMemory(); });
     function updateGenerateEnabled() {
+      required.hidden = !!titleInput.value.trim();
       generateBtn.disabled = selectedIds.length === 0 || titleInput.value.trim() === "";
     }
     const movePick = (from, to) => {
@@ -1623,7 +1688,9 @@ function mountSurface(context, { container }) {
           renderPicks();
           renderPool();
         });
-        row.append(upBtn, downBtn, grip, el("span", { className: "reportit-pickrow-title", textContent: o.title }), el("span", { className: "reportit-pickrow-type", textContent: typeLabel(o.type) }), remove);
+        const actions=el("details",{className:"ri-actions"},[el("summary",{textContent:"⋯",ariaLabel:t("Actions")}),upBtn,downBtn,remove]);
+        for(const b of [upBtn,downBtn,remove]) b.textContent=b.title;
+        row.append(grip, el("span", { className: "reportit-pickrow-title", textContent: o.title, title:o.title }), el("span", { className: "reportit-pickrow-type", textContent: typeLabel(o.type) }), actions);
         pickList.append(row);
       });
       if (!selectedIds.length) pickList.append(el("p", { className: "rp-note", textContent: t("Choose objects on the left, or select all filtered results.") }));
@@ -1675,7 +1742,10 @@ function mountSurface(context, { container }) {
       expand.setAttribute("aria-expanded", String(visible));
     }
     expand.onclick = () => showOutline(outline.hidden);
+    const scale=el("strong");
+    expand.after(scale);
     const fit = new ResizeObserver(() => {
+      if (preview.clientWidth) scale.textContent = (documentMode ? Math.round((preview.clientWidth-26)*25.4/210/96*100) : 100)+"% · A4";
       if (preview.clientWidth && documentMode) {
         preview.style.setProperty("--ri-zoom", String((preview.clientWidth - 26) / (210 * 96 / 25.4)));
       }
@@ -1688,7 +1758,58 @@ function mountSurface(context, { container }) {
     mountedControls.push(documents.settings);
     const quick = el("button", { type: "button", className: "reportit-chip", textContent: t("Quick report") });
     const mode = el("button", { type: "button", className: "reportit-chip", textContent: t("Document") });
-    const tabs = el("div", { className: "reportit-bulkrow" }, [quick, mode]);
+    const required = el("span",{className:"ri-required",textContent:t("Enter a report title.")});
+    // Inside the label it would join the title's name; aria-describedby still reads it.
+    required.setAttribute("aria-hidden","true");
+    titleInput.required = true;
+    required.id="ri-required-title";
+    titleInput.setAttribute("aria-describedby",required.id);
+    const detailsCard = el("div",{className:"ri-card ri-quick-details"},[
+      el("label",{className:"ri-field"},[
+        textNode(t("Report title (required)")), titleInput, required
+      ]),
+      el("label",{className:"ri-field"},[textNode(t("Short description (optional)")),descInput]),
+      flowSwitch, numberSwitch
+    ]);
+    const selection = el("div",{className:"reportit-col"},[
+      el("h3",{className:"reportit-col-head"},[textNode(t("Selected notes")),pickCount]),
+      el("div",{className:"ri-selection-card"},[pickList,clearBtn]),
+      pickCol.firstChild,detailsCard
+    ]);
+    const printCard = el("div",{className:"ri-card ri-quick-details"});
+    const layout = el("div",{className:"reportit-col"},[printCard,propertiesDetails]);
+    const logos = el("div",{className:"reportit-col"},[coverFields,footerFields]);
+    const quickNames=[t("Selection"),t("Page layout"),t("Logos & footer")];
+
+    function quickView(i){
+
+      containerMount.classList.add("ri-side");
+      const heading=el("div",{className:"ri-heading"},[
+        mark(i ? QUICK_ICONS[i] : "quick"),el("strong",{className:"ri-title",textContent:i ? quickNames[i] : t("Quick report")}),containerMount,
+        el("span",{className:"rp-note ri-sub",textContent:[t("Choose notes and arrange them in print order."),t("Page breaks, numbering and properties."),t("Cover logos and the page footer.")][i]})
+      ]);
+      builder.replaceChildren(heading,navigation(quickNames,i,quickView));
+      if(!i) builder.append(poolCol,selection);
+      else {
+        const pane=i===1?layout:logos;
+        pane.classList.add("ri-wide");
+        builder.append(pane);
+        if(i===1){propertiesDetails.open=true;printCard.append(flowSwitch,numberSwitch);}
+      }
+      if(!i) detailsCard.append(flowSwitch,numberSwitch);
+      builder.append(genNote);
+    }
+    quickView(0);
+    const back=el("button",{type:"button",className:"reportit-chip ri-back",ariaLabel:t("Back")+" · ReportIt"},[icon("back"),textNode("ReportIt")]);
+    const tabs = el("div", { className: "reportit-bulkrow ri-bar" }, [back,el("div",{className:"ri-segment"},[quick,mode]),generateBtn,documents.status,documents.generate]);
+    const shortcut=e=>{
+      if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k" && !tabs.hidden && root.isConnected){
+        const field=root.querySelector(".reportit-builder:not([hidden]) .ri-nav input");
+        if(field){e.preventDefault();e.stopPropagation();field.select();field.focus();}
+      }
+    };
+    window.addEventListener("keydown",shortcut,true);
+    mountedControls.push({dispose:()=>window.removeEventListener("keydown",shortcut,true)});
     builder.before(tabs, documents.panel);
     let documentMode = false, printTitle;
     const switchMode = active => {
@@ -1699,8 +1820,17 @@ function mountSurface(context, { container }) {
       mode.setAttribute("aria-pressed", String(active));
       documents.panel.hidden = !active;
       builder.hidden = active;
-      if (active) { documents.showList(); documents.generate.before(coverFields); }
+      generateBtn.hidden=active;
+      documents.status.hidden=!active;
+      documents.generate.hidden=!active || !documents.hasDocument();
+      if (active) { documents.showList(); documents.cover.append(coverFields); }
       else footerFields.before(coverFields);
+    };
+    const hostBack=container.closest(".core-plugin-view-pane")?.parentElement.querySelector(".core-back-button");
+    back.onclick=()=>{
+      if(hostBack) hostBack.click();
+      else if(documentMode && documents.hasDocument()) documents.back();
+      else {switchMode(false);quickView(0);}
     };
     quick.onclick = () => switchMode(false);
     mode.onclick = () => switchMode(true);
@@ -1709,7 +1839,7 @@ function mountSurface(context, { container }) {
       previewWrap.hidden = true;
       tabs.hidden = false;
       switchMode(documentMode);
-      documents.generate.before(documents.diagnostics);
+      documents.panel.append(documents.diagnostics);
     };
     editBtn.addEventListener("click", exitPreview);
     // Core's global Back button unwinds *section* history, which never
@@ -1787,7 +1917,7 @@ function mountSurface(context, { container }) {
         description: descInput.value,
         dateText: formatDate(new Date()),
         sections,
-        footer: { note: footerNoteInput.value, logoUri: footerLogoUri, align: footerAlignValue, pageNumbers: pageNumbers.checked },
+        footer: { note: footerNoteInput.value, logoUri: footerLogoUri, align: footerAlignValue, pageNumbers: numberPages },
         coverLogos,
       });
       const documentPages = await renderReport(model, result.uris, root);
@@ -1888,7 +2018,7 @@ const styles = `
 .ri-docs.reportit-builder { grid-template-columns: minmax(210px, 1fr) minmax(260px, 1.35fr) minmax(200px, 1fr); gap: 16px; }
 .ri-docs .ri-scroll { max-height: 53vh; overflow: auto; padding: 3px; }
 .ri-docs .ri-note, .ri-docs .ri-entry { border: 1px solid var(--notible-border); padding: 9px; border-radius: 9px; cursor: grab; touch-action: none; overflow-wrap: anywhere; }
-.ri-docs .ri-note > .reportit-col, .ri-docs input { flex: 1; min-width: 0; }
+.ri-docs input { flex: 1; min-width: 0; }
 .ri-docs .ri-note:hover, .ri-docs .ri-entry:hover { background: var(--notible-surface); }
 .ri-docs [aria-grabbed=true] { opacity: .6; }
 .ri-docs [data-excluded=yes] { opacity: .52; }
@@ -1911,11 +2041,9 @@ const styles = `
 .reportit-selection-head { margin-top: 12px; }
 .reportit-select-all, .reportit-option { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
 .reportit-select-all { padding: 10px 6px 6px; border-bottom: 1px solid var(--notible-border); }
-.reportit-type-filter, .reportit-document-options { font-size: 12px; }
-.reportit-type-filter summary, .reportit-document-options summary { cursor: pointer; padding: 8px 0; color: var(--notible-muted); }
+.reportit-type-filter { font-size: 12px; }
+.reportit-type-filter summary { cursor: pointer; padding: 8px 0; color: var(--notible-muted); }
 .reportit-type-filter { flex-basis: 100%; }
-.reportit-document-options { border-top: 1px solid var(--notible-border); margin-top: 8px; }
-.reportit-document-options .reportit-logo-row { margin: 8px 0; }
 .reportit input[type="checkbox"] { accent-color: var(--notible-accent); width: 15px; height: 15px; flex: none; }
 .reportit button:focus-visible, .reportit input:focus-visible, .reportit select:focus-visible, .reportit summary:focus-visible { outline: 2px solid var(--notible-accent); outline-offset: 2px; }
 .reportit-count { margin-left: 6px; color: var(--notible-faint); font-weight: 500; }
@@ -1977,7 +2105,210 @@ const styles = `
 .ri-pages .rp-doc { zoom: var(--ri-zoom, 1); }
 .ri-outline { flex: 0 0 min(28%, 300px); max-height: 72vh; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
 .ri-outline .reportit-chip { text-align: left; white-space: normal; overflow-wrap: anywhere; flex-shrink: 0; }
-.ri-docs:has(.reportit-generate[hidden]) .reportit-document-options { display: none; }
+
+/* NO-390 direction A, sized as Notible Settings (NO-297): 14px rows, 228px nav,
+   26px titles with an outlined icon box, outlined cards (radius 12) with hairlines. */
+.reportit { --ri-fill: color-mix(in srgb, var(--notible-text) 7%, var(--notible-background)); }
+.reportit-shell { container-type:inline-size; gap:24px; font-size:14px; }
+.reportit-shell .reportit-builder, .ri-docs.reportit-builder {
+  grid-template-columns:228px minmax(0,1fr) minmax(0,1.15fr); gap:24px 32px;
+}
+.ri-docs.ri-library { grid-template-columns:minmax(0,3fr) minmax(0,2fr); }
+.ri-library > .reportit-col:first-child button { text-align:left; font-size:15px; min-height:46px; color:inherit; }
+.reportit-builder > .rp-note,.reportit-builder > .reportit-diagnostics { grid-column:1/-1; }
+.ri-wide { grid-column:2/-1; }
+.reportit-shell .reportit-col-head { margin:0 0 10px; font-size:15px; font-weight:650; color:var(--notible-text); }
+.reportit-shell .reportit-col-head .reportit-count { margin-left:8px; font-size:13px; font-weight:500; color:var(--notible-muted); }
+
+/* Top bar: back, segmented mode, status, one primary action. */
+.ri-bar { display:flex; align-items:center; gap:12px; flex-wrap:wrap; border-bottom:1px solid var(--notible-border); padding-bottom:16px; }
+.ri-bar .reportit-chip { border-color:transparent; min-height:36px; font-size:14px; font-weight:600; color:var(--notible-text); }
+.ri-back { display:inline-flex; align-items:center; gap:8px; padding:0 10px; white-space:nowrap; }
+.reportit .ri-back svg { width:18px; height:18px; }
+.ri-back:hover { background:var(--notible-hover); }
+.ri-segment { display:flex; gap:2px; padding:4px; border-radius:10px; background:var(--ri-fill); margin-right:auto; }
+.ri-bar .ri-segment .reportit-chip { min-height:32px; padding:0 14px; border:0; border-radius:7px; color:var(--notible-muted); }
+.ri-bar .ri-segment .reportit-chip:hover { color:var(--notible-text); }
+.ri-bar .ri-segment .reportit-chip[aria-pressed=true] { background:var(--notible-background); color:var(--notible-text); box-shadow:0 1px 3px rgba(0,0,0,.14),0 0 0 1px var(--notible-border-subtle); }
+.ri-bar .reportit-generate { min-height:36px; padding:0 16px; border-radius:8px; font-size:14px; align-self:center; }
+.ri-bar > .rp-note { font-size:13px; }
+
+/* Title: outlined icon box, 26px title, breadcrumb under it, picker on the right. */
+.ri-heading { display:grid; grid-column:1/-1; grid-template-columns:44px minmax(0,1fr) auto; grid-template-areas:"mark title side" "mark sub side"; align-items:center; gap:2px 14px; margin-bottom:4px; }
+.ri-mark { grid-area:mark; display:grid; place-items:center; width:44px; height:44px; box-sizing:border-box; border:1px solid var(--notible-border); border-radius:11px; color:var(--notible-accent); }
+.ri-mark svg { width:20px; height:20px; }
+.reportit svg.ri-icon { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; flex:none; }
+.ri-heading .ri-title { grid-area:title; min-width:0; margin:0; font-size:26px; font-weight:700; letter-spacing:-.02em; line-height:1.2; color:var(--notible-text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ri-heading input.ri-title { box-sizing:border-box; width:100%; min-height:0; margin-left:-7px; padding:0 6px; border:1px solid transparent; border-radius:8px; background:transparent; font:inherit; font-size:26px; font-weight:700; }
+.ri-heading input.ri-title:hover { border-color:var(--notible-border); }
+.ri-heading input.ri-title:focus { border-color:var(--notible-accent); outline:none; }
+.ri-heading .ri-sub { grid-area:sub; font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ri-heading .ri-side { grid-area:side; display:flex; align-items:center; gap:6px; }
+.ri-heading .ri-side.reportit-select-mount { min-width:180px; }
+.ri-picker { display:inline-flex; align-items:center; gap:10px; }
+.ri-heading .ri-picker.reportit-chip, .ri-pill { border:0; border-radius:8px; background:var(--ri-fill); color:var(--notible-text); font-weight:600; }
+.ri-heading .ri-picker.reportit-chip { min-height:36px; padding:0 12px 0 14px; font-size:14px; }
+.ri-heading .ri-picker:hover { background:var(--notible-hover); }
+.ri-picker svg { width:16px; height:16px; color:var(--notible-muted); }
+.ri-manage summary { list-style:none; display:grid; place-items:center; width:36px; height:36px; border-radius:8px; cursor:pointer; color:var(--notible-muted); }
+.ri-manage summary:hover { background:var(--notible-hover); }
+.ri-manage[open] { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+
+/* Side nav, as Settings: Find a setting with its Ctrl K hint, icon + name, active outlined. */
+.ri-nav { display:flex; flex-direction:column; gap:2px; min-width:0; }
+.ri-find { position:relative; margin-bottom:12px; }
+.ri-find svg { position:absolute; left:12px; top:50%; width:15px; height:15px; transform:translateY(-50%); color:var(--notible-muted); }
+.ri-find input.reportit-search { display:block; box-sizing:border-box; width:100%; height:38px; padding:6px 58px 6px 34px; border:1px solid var(--notible-border); border-radius:9px; background:transparent; font-size:13.5px; }
+.ri-find input.reportit-search:focus { border-color:var(--notible-accent); outline:none; }
+.ri-find kbd { position:absolute; right:9px; top:50%; transform:translateY(-50%); padding:1px 6px; border:1px solid var(--notible-border); border-radius:5px; color:var(--notible-muted); font:inherit; font-size:11px; font-weight:600; pointer-events:none; }
+.ri-find input:not(:placeholder-shown) ~ kbd { display:none; }
+.ri-nav .reportit-chip { display:grid; grid-template-columns:18px minmax(0,1fr); gap:12px; align-items:center; min-height:38px; padding:7px 12px; border:1px solid transparent; border-radius:8px; background:transparent; color:var(--notible-text); font-size:14px; font-weight:500; text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ri-nav .reportit-chip svg { width:17px; height:17px; color:var(--notible-muted); }
+.ri-nav .reportit-chip:hover:not([aria-current=true]) { border-color:transparent; background:var(--notible-hover); }
+.ri-nav .reportit-chip[aria-current=true] { border-color:var(--notible-border); font-weight:650; }
+.ri-nav .reportit-chip[aria-current=true] svg { color:var(--notible-accent); }
+
+/* Cards: outlined, radius 12, hairlines between rows. */
+.ri-docs .ri-scroll, .ri-output, .ri-card, .reportit-shell .reportit-list { box-sizing:border-box; min-width:0; padding:0; gap:0; border:1px solid var(--notible-border); border-radius:12px; background:transparent; }
+.ri-output, .ri-card { overflow:hidden; }
+.ri-docs .ri-entry, .ri-docs .ri-note, .reportit-shell .reportit-poolrow, .reportit-shell .reportit-pickrow, .ri-output > *, .ri-card > * {
+  box-sizing:border-box; flex-shrink:0; min-height:48px; margin:0; padding:7px 16px; border:0; border-radius:0; border-bottom:1px solid var(--notible-border-subtle); font-size:14px;
+}
+.ri-docs .ri-scroll > :last-child, .ri-output > :last-child, .ri-card > :last-child, .reportit-shell .reportit-list > :last-child { border-bottom:0; }
+.ri-docs .ri-note:hover, .ri-docs .ri-entry:hover { background:var(--notible-hover); }
+
+/* Notes beside the outline. */
+.ri-docs .ri-note { display:flex; flex-wrap:nowrap; align-items:center; gap:10px; }
+.ri-docs .ri-note > svg { color:var(--notible-muted); }
+.ri-docs .ri-note.ri-used > svg { color:var(--notible-accent); }
+.ri-docs .ri-note strong { min-width:0; flex:1; font-weight:500; }
+.ri-heading .rp-note, .ri-entry strong, .ri-note strong { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+.ri-docs .ri-note > button { display:grid; place-items:center; flex:none; width:30px; height:30px; padding:0; border:0; border-radius:7px; background:transparent; color:var(--notible-muted); font-size:17px; }
+.ri-docs .ri-note > button:hover { background:var(--notible-active); color:var(--notible-text); }
+.ri-note.ri-used strong, .ri-docs .ri-note.ri-used > button { color:var(--notible-accent); }
+.ri-docs .reportit-col:has(> .ri-scroll) > .reportit-bulkrow { flex-wrap:nowrap; align-items:center; }
+.ri-docs .reportit-col:has(> .ri-scroll) > .reportit-bulkrow > input { height:38px; box-sizing:border-box; border-radius:9px; font-size:13.5px; padding:6px 12px; background:transparent; }
+.ri-docs .reportit-col:has(> .ri-scroll) > .reportit-bulkrow > details { flex:none; }
+.ri-docs .reportit-col:has(> .ri-scroll) > .reportit-bulkrow > details[open] { flex:1 0 100%; }
+.ri-docs .reportit-col:has(> .ri-scroll) > .reportit-bulkrow:has(details[open]) { flex-wrap:wrap; }
+.ri-docs .reportit-col:has(> .ri-scroll) > .reportit-bulkrow > details > summary { list-style:none; display:flex; align-items:center; height:38px; box-sizing:border-box; padding:0 12px; border:1px solid var(--notible-border); border-radius:9px; color:var(--notible-muted); font-size:13px; font-weight:600; }
+
+/* Outline rows: grip, number and title on one line; the ⋯ menu at the end. */
+.ri-docs .ri-entry { padding-inline-start:calc(12px + var(--ri-depth, 0) * 22px); }
+.ri-docs .ri-entry > .reportit-bulkrow { flex-wrap:nowrap; align-items:center; gap:10px; min-height:32px; }
+.ri-grip { flex:none; width:12px; color:var(--notible-faint); cursor:grab; font-size:13px; line-height:1; }
+.ri-docs .ri-entry .ri-num { flex:none; min-width:26px; max-width:40%; font-size:14px; line-height:1.4; color:var(--notible-muted); font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ri-docs .ri-entry > .reportit-bulkrow > strong { min-width:0; font-weight:500; line-height:1.4; }
+.ri-docs .ri-entry > .reportit-bulkrow > input { flex:1; min-width:0; min-height:0; height:30px; box-sizing:border-box; margin-left:-7px; padding:0 6px; border:1px solid transparent; border-radius:7px; background:transparent; color:var(--notible-text); font:inherit; font-size:14px; line-height:1.4; }
+.ri-docs .ri-entry > .reportit-bulkrow > input:hover { border-color:var(--notible-border); }
+.ri-docs .ri-entry > .reportit-bulkrow > input:focus { border-color:var(--notible-accent); outline:none; }
+.ri-docs .ri-chapter .ri-num, .ri-docs .ri-chapter > .reportit-bulkrow > input, .ri-docs .ri-chapter > .reportit-bulkrow > strong { font-weight:650; color:var(--notible-text); }
+.ri-docs .ri-entry > .rp-note { padding-left:48px; }
+.ri-docs .ri-scroll > .rp-note { padding:6px 16px; font-size:12px; color:var(--notible-faint); border-bottom:1px solid var(--notible-border-subtle); }
+.ri-entry .ri-actions, .reportit-pickrow .ri-actions { margin-left:auto; }
+.ri-actions summary { list-style:none; display:grid; place-items:center; width:30px; height:30px; border-radius:7px; color:var(--notible-muted); cursor:pointer; }
+.ri-actions summary:hover { background:var(--notible-active); color:var(--notible-text); }
+.ri-actions > .reportit-bulkrow, .ri-actions[open] { display:flex; flex-wrap:wrap; gap:6px; }
+.ri-actions[open] { flex-basis:100%; justify-content:flex-end; padding-bottom:6px; }
+.ri-actions[open] summary { margin-left:auto; }
+.ri-entry:has(.ri-actions[open]) > .reportit-bulkrow, .reportit-pickrow:has(details[open]) { flex-wrap:wrap; }
+.ri-actions button.reportit-move, .ri-actions button.reportit-remove { font-size:13px; padding:6px 10px; color:inherit; opacity:1; }
+.ri-actions button:disabled { opacity:.4; }
+.ri-add-row { display:flex; align-items:center; width:100%; min-height:48px; padding:0 16px; border:0; background:transparent; color:var(--notible-accent); font:inherit; font-size:14px; font-weight:500; text-align:left; cursor:pointer; }
+.ri-add-row:hover { background:var(--notible-hover); }
+.ri-add-row.ri-danger { color:var(--notible-danger); }
+
+/* Output: label left, control right. */
+.ri-output > *, .ri-card > .reportit-bulkrow { display:flex; flex-direction:row; flex-wrap:nowrap; align-items:center; justify-content:space-between; gap:12px; }
+.ri-select-row > .rp-note { font-size:14px; color:var(--notible-text); }
+.ri-select-row > input { flex:0 1 220px; min-width:0; height:34px; box-sizing:border-box; border-radius:8px; font-size:14px; }
+.ri-output .reportit-select-mount, .ri-card .reportit-select-mount { min-width:120px; max-width:60%; }
+.ri-link-row { width:100%; background:transparent; color:var(--notible-text); font:inherit; text-align:left; cursor:pointer; }
+.ri-link-row:hover, .ri-output > .ri-switch:hover { background:var(--notible-hover); }
+.ri-pill { display:inline-flex; align-items:center; gap:6px; max-width:60%; min-height:32px; box-sizing:border-box; padding:0 8px 0 12px; font-size:13.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ri-pill svg { width:15px; height:15px; color:var(--notible-muted); }
+
+/* Switch rows: the whole row is the button; the switch is drawn after the label. */
+.reportit-shell .ri-switch.reportit-chip, .reportit-shell .ri-switch.reportit-chip[data-on] { display:flex; align-items:center; gap:10px; width:100%; border:0; border-radius:0; background:transparent; color:var(--notible-text); font-size:14px; text-align:left; white-space:nowrap; }
+.reportit-shell .ri-switch.reportit-chip:hover { background:var(--notible-hover); }
+.ri-switch::after { content:""; flex:none; margin-left:auto; width:36px; height:20px; border-radius:999px; background:radial-gradient(circle at 10px 50%, var(--notible-background) 7px, transparent 7.5px), var(--notible-faint); }
+.ri-switch[aria-pressed=true]::after { background:radial-gradient(circle at 26px 50%, var(--notible-background) 7px, transparent 7.5px), var(--notible-accent); }
+.ri-choice-name { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.ri-choice .rp-note { flex:none; font-size:12.5px; color:var(--notible-muted); }
+.ri-docs .ri-choice .rp-note[data-empty=yes] { color:var(--notible-warning); }
+
+/* Other views: one outlined card of rows. Profiles: rules beside the active profile. */
+.ri-pane { box-sizing:border-box; min-width:0; padding:4px 16px; border:1px solid var(--notible-border); border-radius:12px; overflow-wrap:anywhere; }
+.ri-pane > * { margin-block:6px; }
+.ri-pane > .reportit-bulkrow, .ri-pane > .reportit-col { display:flex; flex-direction:row; align-items:center; justify-content:space-between; min-height:48px; margin:0; border-bottom:1px solid var(--notible-border-subtle); gap:12px; }
+.ri-pane > .reportit-col > .rp-note { min-width:26%; }
+.ri-pane > .rp-note { display:block; }
+.ri-pane > .reportit-bulkrow > :first-child { margin-right:auto; }
+.ri-pane > .reportit-col > .rp-note:first-child, .ri-pane > .reportit-bulkrow > .rp-note:first-child { font-size:14px; color:var(--notible-text); }
+.ri-pane > .reportit-col > .reportit-title-input { flex:0 1 420px; min-height:36px; font-size:14px; }
+.ri-pane > .reportit-bulkrow > .ri-switch.reportit-chip { width:auto; flex:1; padding:0; background:transparent; }
+.ri-pane.ri-profile { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); align-items:start; gap:24px 32px; padding:0; border:0; }
+.ri-pane.ri-profile > .reportit-col { display:flex; flex-direction:column; align-items:stretch; justify-content:start; gap:0; min-height:0; border:0; }
+.ri-profile .ri-rule-group { margin:22px 0 10px; font-size:15px; font-weight:650; color:var(--notible-text); }
+.ri-profile .ri-rule-menu > .ri-rule-group:first-child { margin-top:0; }
+.ri-profile .ri-card.reportit-typechips { display:flex; flex-direction:column; flex-wrap:nowrap; gap:0; }
+.ri-profile .reportit-col > .rp-note { margin-top:8px; padding:0 4px; font-size:13px; }
+.ri-profile .reportit-col > .reportit-typechips:not(.ri-card) { margin-top:10px; }
+
+.ri-docs [data-empty=yes] { color:var(--notible-warning); }
+.ri-selection-card { border:1px solid var(--notible-border); border-radius:12px; overflow:hidden; }
+.ri-selection-card .reportit-picklist > .rp-note { padding:14px 16px; }
+.ri-selection-card + h3 { margin-top:16px; }
+.ri-selection-card .reportit-picklist { border:0; border-radius:0; }
+.ri-selection-card > button { width:100%; min-height:46px; border:0; border-top:1px solid var(--notible-border-subtle); border-radius:0; padding:0 16px; text-align:left; color:var(--notible-accent); font-size:14px; }
+.ri-quick-details .ri-field { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.15fr); align-items:center; gap:4px 12px; }
+.ri-field :is(input,textarea) { box-sizing:border-box; width:100%; font-size:14px; background:var(--ri-fill); border-color:transparent; }
+.ri-field textarea { resize:none; }
+.ri-field :is(input,textarea):focus { border-color:var(--notible-accent); }
+.ri-field .ri-required { grid-column:2; font-size:12px; }
+.reportit-shell .ri-quick-details .ri-switch.reportit-chip { white-space:normal; border-bottom:1px solid var(--notible-border-subtle); }
+.reportit-shell .ri-quick-details .ri-switch:last-child { border-bottom:0; }
+.ri-pane > .reportit-col.ri-cover-host { display:block; padding-block:16px; border:0; }
+.ri-card :is(.ri-pill) { cursor:pointer; font-family:inherit; max-width:none; padding-inline:12px; }
+.ri-card .ri-pill:hover { background:var(--notible-active); }
+:is(.ri-cover-logos,.ri-footer-card) .reportit-bulkrow > span:first-child { margin-right:auto; }
+.ri-card:is(.ri-cover-logos,.ri-footer-card) > .reportit-bulkrow { flex-wrap:wrap; gap:8px; }
+.reportit-shell .reportit-footer-fields { gap:0; margin-top:16px; padding-top:0; border-top:0; }
+.ri-footer-card .reportit-title-input { flex:0 1 360px; min-height:34px; font-size:14px; background:var(--ri-fill); border-color:transparent; }
+.ri-footer-card .reportit-title-input:focus { border-color:var(--notible-accent); }
+.ri-footer-card .reportit-logo-status { font-size:13px; color:var(--notible-muted); }
+.ri-footer-card .reportit-select-mount { min-width:180px; }
+
+.ri-required { color:var(--notible-danger); }
+.ri-outline .reportit-chip { min-height:36px; padding:8px; }
+
+@container (max-width:1000px) {
+  .reportit-shell .reportit-builder:not(.ri-library) { grid-template-columns:196px minmax(0,1fr) minmax(0,1.15fr); gap:20px 24px; }
+}
+/* Narrow: the nav becomes a row above the two columns, as Settings stacks its nav. */
+@container (max-width:820px) {
+  .reportit-shell .reportit-builder:not(.ri-library) { grid-template-columns:minmax(0,1fr) minmax(0,1.1fr); gap:16px 20px; }
+  .reportit-shell .ri-library { grid-template-columns:1fr 1fr; }
+  .ri-nav { grid-column:1/-1; flex-direction:row; flex-wrap:wrap; gap:4px; }
+  .ri-find { flex:0 0 210px; margin:0 8px 0 0; }
+  .ri-nav .reportit-chip { min-height:36px; padding:6px 10px; gap:8px; }
+  .ri-wide { grid-column:1/-1; }
+  .ri-pane.ri-profile { grid-template-columns:minmax(0,1fr); }
+  .ri-pane.ri-profile > .reportit-col:last-child { grid-row:1; }
+  .ri-docs .ri-note, .ri-docs .ri-entry, .ri-output > *, .ri-card > * { padding-inline:12px; }
+  .ri-docs .ri-entry { padding-inline-start:calc(8px + var(--ri-depth, 0) * 18px); }
+  .ri-bar { gap:8px; }
+}
+@container (max-width:560px) {
+  .reportit-shell .reportit-builder:not(.ri-library), .reportit-shell .ri-library { grid-template-columns:minmax(0,1fr); }
+  .ri-find { flex-basis:100%; margin:0 0 6px; }
+  .ri-heading { grid-template-areas:"mark title" "mark sub" "side side"; grid-template-columns:44px minmax(0,1fr); }
+  .ri-heading .ri-side { justify-self:start; margin-top:8px; }
+}
+/* The host supplies a heading and Back outside the mount. Keep its sidebar toggle. */
+.core-topbar:has(~ [data-plugin-view^="notible.reportit:"] .reportit) { margin:0; }
+.core-topbar:has(~ [data-plugin-view^="notible.reportit:"] .reportit) > div:has(h1),
+.core-topbar:has(~ [data-plugin-view^="notible.reportit:"] .ri-bar:not([hidden])) > .core-top-actions { display:none; }
 /* No card here — the report sheet floats on the workspace background like the
    rest of the plugin chrome. Padding is just breathing room around the sheet. */
 .reportit-preview { padding: 12px; background: var(--notible-hover); overflow: auto; max-height: 72vh; }
@@ -2073,7 +2404,7 @@ export default {
   manifest: {
     id: "notible.reportit",
     name: "ReportIt",
-    version: "0.9.0",
+    version: "0.10.0",
     apiVersion: "1.31",
     description: "Create a quick PDF report or build a reusable document from notes, templates and reader profiles.",
     author: "Notible",
@@ -2959,10 +3290,27 @@ export function documentPanel(context, pool) {
   const status = el("p", { className: "rp-note", role: "status" });
   const generate = button(t("Preview document"));
   generate.className = "reportit-generate";
-  const diagnostics = col(), library = col(), editor = col(), options = col(), summary = col();
+  const diagnostics = col(), library = col(), editor = col(), options = col();
   diagnostics.classList.add("reportit-diagnostics");
-  const panel = el("div", { className: "reportit-builder ri-docs", hidden: true },
-    [library, editor, col(summary, options, diagnostics, generate, status)]);
+  const cover=col(), historyPane=col();
+  cover.classList.add("ri-cover-host");
+  const panel = el("div", { className: "reportit-builder ri-docs", hidden: true },[generate,status]);
+  const views=[t("Outline"),t("Profiles"),t("Properties"),t("Templates"),t("Cover & contents"),t("Change history")];
+  let view=0, profileControl;
+  const profileRow=row();
+  function mountProfile(){
+    profileControl?.dispose();
+    const host=el("div",{className:"reportit-select-mount"});
+    profileRow.replaceChildren(hint(t("Reader profile")),host);
+    const options=[{value:"",label:t("Full")},...Object.entries(doc.profiles).map(([value,p])=>({value,label:p.name||value}))];
+    const onChange=id=>{doc.profile=id;changed();};
+    if(context.ui?.mountSelect){
+      profileControl=context.ui.mountSelect(host,{value:doc.profile||"",ariaLabel:t("Reader profile"),options,onChange});
+    }else{
+      for(const {value,label} of options) host.append(button(label,()=>onChange(value)));
+    }
+  }
+  function navigate(i){view=i;describe=null;render();}
   const search = input(t("Search titles…"));
   const filters = new Map(), list = col(), tree = col();
   list.classList.add("ri-scroll");
@@ -2986,6 +3334,7 @@ export function documentPanel(context, pool) {
       failed = true;
       status.textContent = String(error).includes("conflict") ? t("Changed on another device. Reload or save a copy.") : String(error);
       generate.disabled = true;
+      panel.inert = !panel.contains(status);
       editor.inert = library.inert = options.inert = true;
       status.append(row(button(t("Reload"), () => open(key)), button(t("Save a copy"), () => create(structuredClone(doc)))));
     });
@@ -3005,6 +3354,7 @@ export function documentPanel(context, pool) {
       await pending;
       const record = id && !initial ? await data.get(id) : null;
       if (id && !initial && record?.value?.schema !== 1) throw Error(t("Document unavailable"));
+      view=0;
       doc = initial ?? record?.value.doc;
       updateNotes(pool);
       version = record?.version ?? 0;
@@ -3094,10 +3444,14 @@ export function documentPanel(context, pool) {
       // NO-388: custom properties by their label, never the internal custom_* key.
       const props = Object.entries(fields).filter(([k,v]) => k !== "kind" && !structuralField(k) && ["string","number"].includes(typeof v))
         .slice(0, 3).map(([k,v]) => propertyLabel(fields, k) + ": " + v).join(" · ");
-      const info = col(el("strong", { textContent: note.title }), hint([fields.kind ?? note.type, props].filter(Boolean).join(" · ")));
-      if (numbers.has(note.id)) info.append(hint(t("In document: {numbers}", {numbers: numbers.get(note.id).join(", ")})));
-      const entry = row(info, button("+", () => add(note), t("Add note") + " · " + note.title));
+      const used = numbers.has(note.id);
+      const entry = row(icon("note"), el("strong", { textContent: note.title }),
+        button(used && !describe ? "✓" : "+", () => add(note), t("Add note") + " · " + note.title));
       entry.classList.add("ri-note");
+      entry.title = [note.title, fields.kind ?? note.type, props,
+        used && t("In document: {numbers}", {numbers: numbers.get(note.id).join(", ")})
+      ].filter(Boolean).join(" · ");
+      entry.classList.toggle("ri-used",used && !describe);
       dragFrom(entry, { note });
       list.append(entry);
     }
@@ -3114,7 +3468,11 @@ export function documentPanel(context, pool) {
       for (const o of lookup.values()) if (o.type === type) menu.append(button(o.title, () => choose(o.id)));
       filterRow.append(menu);
     }
-    library.replaceChildren(label(t("Notes")), hint(describe === "history" ? t("Choose the history note") : describe ? t("Choose a description note") : t("Drag a note into the tree or click +.")), search, filterRow, list);
+    const filter=el("details",{open:!!filters.size},[el("summary",{textContent:t("Filter")}),filterRow]);
+    const head=label(t("Notes"));
+    head.append(el("span",{className:"reportit-count",textContent:String(notes.length)}));
+    library.replaceChildren(head,row(search,filter),list);
+    if(describe) library.prepend(hint(describe==="history"?t("Choose the history note"):t("Choose a description note")));
     drawList();
   }
   function changed() { render(); void save(); }
@@ -3132,10 +3490,8 @@ export function documentPanel(context, pool) {
     for (const [value,title] of choices) box.append(button(title,()=>{box.open=false; choose(value);}));
     return box;
   }
-  function drawTemplates(catalog, sources) {
-    const box = group(t("Templates"));
+  function drawTemplates(box, catalog, sources) {
     box.append(hint(t("Map headings and properties to rows for each note kind.")));
-    options.append(box);
     doc.layouts ??= {};
     const others = [...records].filter(([id,title]) => id !== key && title);
     if (others.length) {
@@ -3221,8 +3577,7 @@ export function documentPanel(context, pool) {
     refresh();
   }
   // NO-388 DOC-PROPS: one document-wide choice, printed under each note's heading.
-  function drawProperties(sources) {
-    const box = group(t("Properties to show"));
+  function drawProperties(box, sources) {
     box.append(hint(t("Chosen properties print under the heading of every note that has them.")));
     const found = documentPropertyKeys(sources);
     const chosen = Array.isArray(doc.properties) ? doc.properties : [];
@@ -3240,47 +3595,45 @@ export function documentPanel(context, pool) {
     }
     if (!found.size) chips.append(hint(t("None of the notes in this document have a property.")));
     box.append(chips);
-    options.append(box);
   }
-  function drawProfiles(catalog, sources) {
-    doc.profiles ??= {};
-    const switcher = row();
-    const select = (id,name) => {
-      const toggle = button(name,()=>{doc.profile=id;changed();});
-      toggle.dataset.on = (doc.profile || "")===id ? "yes":"no";
-      switcher.append(toggle);
-    };
-    select("",t("Full"));
-    for (const [id,p] of Object.entries(doc.profiles)) select(id,p.name || id);
-    summary.append(switcher);
-    const box = group(t("Profiles"));
-    box.append(hint(t("Hide rows, headings, notes, properties or block types for selected readers.")));
-    options.append(box);
-    const add = button(t("New profile"),()=>{
+  // NO-390 PROFILE-TOGGLES: every rule is one switch row in its group, on when the
+  // profile uses it, with its match count. Turning it off removes the rule.
+  function drawProfiles(rulesBox, box, catalog, sources) {
+    const card = el("div",{className:"ri-card"},[profileRow]);
+    box.append(label(t("Active profile")),card);
+    const add = el("button",{type:"button",className:"ri-add-row",textContent:t("+ New profile"),ariaLabel:t("New profile"),onclick:()=>{
       const id = uid();
       doc.profiles[id]={name:t("New profile"),allow:[],rules:[]};
       doc.profile=id; changed();
-    });
-    box.append(add);
+    }});
     const active = doc.profile && doc.profiles[doc.profile];
-    if (!active) {box.append(hint(t("Full shows everything.")));return;}
+    if (!active) {
+      card.append(add);
+      box.append(hint(t("Hide rows, headings, notes, properties or block types for selected readers.")),hint(t("Full shows everything.")));
+      rulesBox.append(label(t("Hiding rules")),hint(t("Choose or create a profile to hide content from its readers.")));
+      return;
+    }
     const name = input(t("Profile name"),active.name);
-    name.oninput = () => {
-      active.name=name.value;
-      switcher.querySelector('[data-on="yes"]').textContent = name.value;
-    };
-    name.onchange = () => void save();
-    box.append(name);
+    name.oninput = () => { active.name=name.value; };
+    name.onchange = () => { void save(); mountProfile(); };
+    const nameRow = row(hint(t("Name")),name);
+    nameRow.classList.add("ri-select-row");
+    const remove = el("button",{type:"button",className:"ri-add-row ri-danger",textContent:t("Remove profile"),
+      onclick:()=>{delete doc.profiles[doc.profile];doc.profile="";changed();}});
+    card.append(nameRow,add,remove);
+    box.append(hint(t("Hide rows, headings, notes, properties or block types for selected readers.")));
     if (active.legacy) {
       const labels = new Set([...catalog.labels,...active.allow]);
+      const chips = el("div",{className:"reportit-typechips"});
       for (const value of labels) {
         const chip = button(value,()=>{
           active.allow = active.allow.includes(value) ? active.allow.filter(v=>v!==value) : [...active.allow,value];
           changed();
         });
         chip.dataset.on = active.allow.includes(value) ? "yes":"no";
-        box.append(chip);
+        chips.append(chip);
       }
+      box.append(chips);
     }
     const rules = active.rules ??= [];
     const placed = [];
@@ -3306,33 +3659,30 @@ export function documentPanel(context, pool) {
       if (r.type==="field") return t("Hide property") + " · " + (fieldNames.get(r.name) ?? propLabelOf(r.name));
       return t("Hide row") + " · " + r.kind + " · " + (doc.layouts?.[r.kind]?.rows.find(f=>f.id===r.id)?.label ?? r.label);
     };
+    // Heading rules match across spelling variants, so they share one switch.
+    const keyOf = r => r.type==="heading" ? "heading:" + headingKey(r.name) : labelOf(r);
+    const blocksByNote = new Map(sources.map(n=>[n.id,blocksIn(n.body)]));
     const counts = r => targets.filter(n=>{
-      if (r.type==="block") return blocksIn(n.body).some(block => blockRuleHides([r],block));
+      if (r.type==="block") return blocksByNote.get(n.id).some(block => blockRuleHides([r],block));
       if (r.type==="field") return Boolean(propertyText(n.fields[r.name]));
       if (r.type==="property") return matchesProperty(n,r);
       if (r.type==="heading") return [...audienceLines(n.body)].some(({heading,content})=>heading && headingKey(content.slice(heading[0].length)) === headingKey(r.name));
       return (n.fields.kind ?? n.type)===r.kind && doc.layouts?.[r.kind]?.rows.some(f=>f.id===r.id);
     }).length;
-    rules.forEach((rule,i)=>{
-      const count = counts(rule);
-      const chip = button(labelOf(rule) + " · " + count + " ×",()=>{rules.splice(i,1);changed();});
-      if (!count) chip.dataset.empty="yes";
-      box.append(chip);
-    });
+    const activeKeys = new Map();
+    for (const rule of rules) if (!activeKeys.has(keyOf(rule))) activeKeys.set(keyOf(rule),rule);
     const choices = new Map();
-    function offer(rule) {
-      if (rule.type === "heading") {
-        const key = "heading:" + headingKey(rule.name);
-        if (!choices.has(key) && !hiddenHeading(rules,rule.name)) choices.set(key,rule);
-        return;
-      }
-      const name = labelOf(rule);
-      if (!rules.some(r=>labelOf(r)===name)) choices.set(name,rule);
-    }
+    const offer = rule => {
+      const key = keyOf(rule);
+      if (!choices.has(key)) choices.set(key, activeKeys.get(key) ?? rule);
+    };
     // NO-388 BLOCK-HIDE: one rule per "/" menu block type, code also per language found.
-    for (const block of BLOCK_KINDS) offer({type:"block",block});
-    const languages = new Set(targets.flatMap(n => blocksIn(n.body).filter(b => b.kind === "code" && b.lang).map(b => b.lang)));
-    for (const lang of [...languages].sort()) offer({type:"block",block:"code",lang});
+    // Per-language code rows follow "Code blocks" directly.
+    const languages = new Set(targets.flatMap(n => blocksByNote.get(n.id).filter(b => b.kind === "code" && b.lang).map(b => b.lang)));
+    for (const block of BLOCK_KINDS) {
+      offer({type:"block",block});
+      if (block === "code") for (const lang of [...languages].sort()) offer({type:"block",block:"code",lang});
+    }
     for (const name of Array.isArray(doc.properties) ? doc.properties : []) offer({type:"field",name});
     for (const [kind,layout] of Object.entries(doc.layouts ?? {}))
       for (const field of layout.rows) offer({type:"row",kind,id:field.id,label:field.label});
@@ -3341,29 +3691,38 @@ export function documentPanel(context, pool) {
     for (const source of sources) for (const [name,raw] of Object.entries(source.fields)) if (!internalField(name))
       for (const value of Array.isArray(raw)?raw:[raw]) if (["number","boolean","string"].includes(typeof value))
         offer({type:"property",name,value:String(value)});
-    // NO-388 RULE-GROUPS: one menu, three labelled groups. Block choices show
-    // their short name; the accessible name keeps the full rule label.
-    const adder = el("details",{className:"ri-rule-menu"},[el("summary",{textContent:t("Add hiding rule")})]);
+    // Rules whose target left the document stay listed, on, so they can be turned off.
+    for (const rule of activeKeys.values()) offer(rule);
+    // NO-388 RULE-GROUPS: three labelled groups. Block rows show their short name;
+    // the accessible name keeps the full rule label.
+    const adder = el("div",{className:"ri-rule-menu"});
     const groups = [["block",t("Blocks")],["prop",t("Properties")],["rows",t("Rows and headings")]];
     const groupOf = rule => rule.type === "block" ? "block" : ["field","property"].includes(rule.type) ? "prop" : "rows";
     for (const [id,name] of groups) {
-      const members = [...choices.values()].filter(rule => groupOf(rule) === id);
+      const members = [...choices.entries()].filter(([,rule]) => groupOf(rule) === id);
       if (!members.length) continue;
-      const chips = el("div",{className:"reportit-typechips"});
-      for (const rule of members) {
+      const list = el("div",{className:"ri-card reportit-typechips"});
+      for (const [key,rule] of members) {
         const full = labelOf(rule);
         const shown = rule.type === "block" ? (blockNames[rule.block] ?? rule.block) + (rule.lang ? " · " + rule.lang : "") : full;
-        chips.append(button(shown,()=>{adder.open=false;rules.push(rule);changed();},full));
+        const on = activeKeys.has(key);
+        const count = counts(rule);
+        const matches = hint(count === 1 ? t("{count} match",{count}) : t("{count} matches",{count}));
+        if (!count) matches.dataset.empty = "yes";
+        const line = el("button",{type:"button",className:"reportit-chip ri-switch ri-choice",title:full,ariaLabel:full,onclick:()=>{
+          if (on) active.rules = rules.filter(r => keyOf(r) !== key);
+          else rules.push(rule);
+          changed();
+        }},[el("span",{className:"ri-choice-name",textContent:shown}),matches]);
+        line.setAttribute("aria-pressed",String(on));
+        line.dataset.on = on ? "yes" : "no";
+        list.append(line);
       }
-      adder.append(el("h4",{className:"ri-rule-group",textContent:name}),chips);
+      adder.append(el("h4",{className:"ri-rule-group",textContent:name}),list);
     }
-    box.append(adder,
-      hint(t("Orange means no matches. Click a rule to remove it.")),
-      button(t("Remove profile"),()=>{delete doc.profiles[doc.profile];doc.profile="";changed();}));
+    rulesBox.append(adder,hint(t("Orange means no matches in this document.")));
   }
-  function drawParts() {
-    const group = el("details", {open: expanded.has("parts")}, [el("summary", {textContent:t("Cover, contents and history")})]);
-    group.ontoggle = () => { if (group.isConnected) group.open ? expanded.add("parts") : expanded.delete("parts"); };
+  function drawParts(group) {
     for (const [k,name] of [["subtitle",t("Subtitle")],["version",t("Version override")],["date",t("Date")]]) {
       const field = input(name, doc[k] ?? "");
       field.onchange = () => { doc[k] = field.value.trim(); void save(); };
@@ -3381,6 +3740,7 @@ export function documentPanel(context, pool) {
         changed();
       });
       toggle.dataset.on = doc.omit.includes(part) ? "no" : "yes";
+      toggle.classList.add("ri-switch");
       toggle.setAttribute("aria-pressed", String(toggle.dataset.on === "yes"));
       const move = j => {
         if (!order[j]) return;
@@ -3389,7 +3749,7 @@ export function documentPanel(context, pool) {
       };
       group.append(row(toggle,button("↑",()=>move(i-1),t("Move up")),button("↓",()=>move(i+1),t("Move down"))));
     });
-    group.append(hint(t("Version, date, author, comment. The last row supplies the cover version.")),
+    historyPane.replaceChildren(label(t("Change history")),hint(t("Version, date, author, comment. The last row supplies the cover version.")),
       button(describe === "history" ? t("Cancel") : t("Choose the history note"), () => {
         describe = describe === "history" ? null : "history"; render();
       }));
@@ -3397,9 +3757,9 @@ export function documentPanel(context, pool) {
       const chosen = lookup.get(doc.historyId);
       const history = row(hint(chosen?.title ?? t("Missing note")),button(t("Detach"),()=>{delete doc.historyId; changed();}));
       if (!chosen) history.dataset.missing = "yes";
-      group.append(history);
+      historyPane.append(history);
     }
-    options.append(group);
+
   }
   function drawTree(items, depth = 1) {
     items.forEach((item, index) => {
@@ -3410,9 +3770,13 @@ export function documentPanel(context, pool) {
       if (item.chapter) title.onchange = () => { item.label = title.value.trim() || t("Chapter"); void save(); };
       const hidden = num == null && !missing && doc.profile && !item.hidden && doc.profiles?.[doc.profile];
       const position = hidden ? t("Hidden in profile {name}", {name:hidden.name || doc.profile}) : num ?? "–";
-      const entry = col(row(hint(position), title));
+      const number = hint(position);
+      number.classList.add("ri-num");
+      const entry = col(row(number, title));
       entry.classList.add("ri-entry");
-      entry.style.marginInlineStart = (depth - 1) * 14 + "px";
+      entry.classList.toggle("ri-chapter", !!item.chapter);
+      // NO-390: indent the content, not the row, so the hairlines stay full width.
+      entry.style.setProperty("--ri-depth", String(depth - 1));
       if (item.noteId) {
         if (!numbers.has(item.noteId)) numbers.set(item.noteId, []);
         numbers.get(item.noteId).push(position || t("Unnumbered"));
@@ -3437,7 +3801,11 @@ export function documentPanel(context, pool) {
       }));
       if (item.chapter && item.noteId) controls.append(button(t("Detach"), () => { delete item.noteId; changed(); }));
       controls.append(button("×", () => { items.splice(index,1,...item.children); describe = null; changed(); }, t("Remove placement")));
-      entry.append(controls);
+      for(const b of controls.children) if(b.textContent.length===1) b.textContent=b.title;
+      const menu=el("details",{className:"ri-actions"},[el("summary",{textContent:"⋯",ariaLabel:t("Actions")}),controls]);
+      menu.onkeydown=e=>{if(e.key==="Escape"){menu.open=false;menu.firstChild.focus();}};
+      entry.firstChild.prepend(el("span",{className:"ri-grip",textContent:"⠿",title:t("Drag to reorder")}));
+      entry.firstChild.append(menu);
       dragFrom(entry, {uid:item.uid});
       dropAt(entry,item.uid);
       tree.append(entry);
@@ -3498,10 +3866,16 @@ export function documentPanel(context, pool) {
   }
   function render() {
     if (disposed) return;
-    generate.hidden = !doc;
+    const standalone=panel.contains(status);
+    profileControl?.dispose();
+    profileControl=undefined;
+    generate.hidden = !doc || panel.hidden;
+    panel.replaceChildren();
+    if(standalone) panel.append(status,generate);
+    panel.classList.toggle("ri-library",!doc);
     generate.disabled = !doc?.items.length || failed;
     options.replaceChildren();
-    summary.replaceChildren();
+
     const storage = el("details",{},[el("summary",{textContent:t("Where is this saved?")}),
       hint(t("Documents are stored in plugin data, included in backups and synced when sync is enabled."))]);
     options.append(storage);
@@ -3510,14 +3884,21 @@ export function documentPanel(context, pool) {
       if (!records.size) library.append(hint(t("No documents yet")));
       const name = input(t("Document title"));
       welcome(name);
+      panel.append(library,editor,options,diagnostics);
       for (const [id,title] of records) library.append(button(title || t("Document unavailable"), () => open(id)));
       return;
     }
     const name = input(t("Document title"), doc.title || t("Untitled"));
     name.onchange = () => { doc.title = name.value.trim() || t("Untitled"); name.value = doc.title; void save(); };
-    const tools = row(button(t("Documents"), async () => { await pending; if (!failed) void open(null); }),
+    // NO-390: the library is opened by a select-like picker, not a small outline button.
+    const documentsButton=button(t("Documents"), async () => { await pending; if (!failed) void open(null); });
+    documentsButton.classList.add("ri-picker");
+    documentsButton.append(icon("chevron"));
+    const tools = row(documentsButton,
       button(t("Duplicate"), () => create({...structuredClone(doc), importId:undefined, title: doc.title + " · " + t("Copy")})),
       button(t("Delete"), () => { confirming = true; render(); }));
+    const manage=el("details",{className:"ri-manage"},[el("summary",{textContent:"⋯",ariaLabel:t("Actions")}),...Array.from(tools.children).slice(1)]);
+    tools.append(manage);
     if (confirming) tools.replaceChildren(hint(t("Delete this document? Notes stay unchanged.")),
       button(t("Cancel"), () => { confirming = false; render(); }),
       button(t("Delete document"), async () => {
@@ -3526,25 +3907,66 @@ export function documentPanel(context, pool) {
         panel.inert = false;
         if (!failed) await open(null);
       }));
-    const chapter = button(t("+ Chapter"), () => { doc.items.push({uid:uid(),chapter:true,label:t("Chapter"),children:[]}); changed(); });
+    const chapter = button(t("+ Add chapter"), () => { doc.items.push({uid:uid(),chapter:true,label:t("Chapter"),children:[]}); changed(); });
     tree.replaceChildren();
     numbers.clear();
     numbering.clear();
     builderModel(doc, [...lookup.values()], [], numbering);
     drawTree(doc.items);
-    drawParts();
-    const placedSources = notes.filter(note => numbers.has(note.id)).map(documentSource);
-    drawProperties(placedSources);
     const end = hint(t("Drop here to append"));
     dropAt(end);
     tree.append(end);
-    editor.replaceChildren(tools, name, hint(t("Move a chapter with its children. Indent for a sublevel.")), chapter, tree);
-    drawLibrary();
-    summary.append(label(t("Preview document")), hint(t("Choose a profile, then check the pages before printing.")));
-    const placed = notes.filter(note => numbers.has(note.id));
-    const catalog = settingsCatalog(placed), sources = placed.map(documentSource);
-    drawProfiles(catalog,sources);
-    drawTemplates(catalog,sources);
+    doc.profiles ??= {};
+    doc.omit ??= [];
+    name.classList.add("ri-title");
+    tools.classList.add("ri-side");
+    const heading=el("div",{className:"ri-heading"},[mark(DOC_ICONS[view]),view?el("strong",{className:"ri-title",textContent:views[view]}):name,tools,
+      el("span",{className:"rp-note ri-sub",textContent:t("Documents")+" / "+doc.title+"  ·  "+t("{count} notes",{count:numbers.size})})]);
+    panel.append(heading,navigation(views,view,navigate));
+    if(!view || view===1) mountProfile();
+    if(!view){
+      const contents=toggleButton(t("Table of contents"),!doc.omit.includes("contents"),()=>{
+        doc.omit=doc.omit.includes("contents")?doc.omit.filter(p=>p!=="contents"):[...doc.omit,"contents"];changed();
+      });
+      contents.textContent=t("Table of contents");
+      contents.classList.add("ri-switch");
+      // NO-390: chosen properties as a pill with the count when collapsed; one shows its name.
+      const chosen=Array.isArray(doc.properties)?doc.properties:[];
+      const placedFields=documentPropertyKeys(notes.filter(note=>numbers.has(note.id)).map(documentSource));
+      const valueText=!chosen.length?t("None"):chosen.length===1?(placedFields.get(chosen[0])??propLabelOf(chosen[0])):t("{count} chosen",{count:chosen.length});
+      const propertiesRow=el("button",{type:"button",className:"ri-link-row",ariaLabel:t("Properties")+" · "+chosen.length,onclick:()=>navigate(2)},
+        [el("span",{textContent:t("Properties")}),el("span",{className:"ri-pill"},[textNode(valueText),icon("next")])]);
+      profileRow.classList.add("ri-select-row");
+      const output=col(profileRow,propertiesRow,contents);
+      output.classList.add("ri-output");
+      chapter.className="ri-add-row";
+      tree.append(chapter);
+      editor.replaceChildren(label(t("Document outline")),tree,label(t("Output")),output);
+      drawLibrary();
+      panel.append(library,editor);
+    }else{
+      const pane=view===5 ? historyPane : el("section");
+      if(view===4 || view===5) drawParts(pane);
+      if(view===4) pane.append(cover);
+      if(view<=3){
+        const placed=notes.filter(note=>numbers.has(note.id));
+        const sources=placed.map(documentSource);
+        if(view===1){
+          const rulesBox=col(), manage=col();
+          drawProfiles(rulesBox,manage,settingsCatalog(placed),sources);
+          pane.classList.add("ri-profile");
+          pane.append(rulesBox,manage);
+        }
+        if(view===2) drawProperties(pane,sources);
+        if(view===3) drawTemplates(pane,settingsCatalog(placed),sources);
+      }
+      if(describe==="history") drawLibrary();
+      if(describe==="history") panel.append(library);
+      else pane.classList.add("ri-wide");
+      pane.classList.add("ri-pane");
+      panel.append(pane);
+    }
+    panel.append(diagnostics);
   }
   async function build(rows, logos) {
     await pending;
@@ -3558,7 +3980,7 @@ export function documentPanel(context, pool) {
       diagnostics.append(hint(t("Some lines were hidden because they mention a hidden note.")));
     return result;
   }
-  return { panel, generate, diagnostics, status, build, showList, settings: { dispose() { disposed = true; } } };
+  return { panel, generate, cover, hasDocument:()=>!!doc,back:async()=>{await pending;if(!failed)open(null);}, diagnostics, status, build, showList, settings: { dispose() { profileControl?.dispose(); disposed = true; } } };
 }
 
 // Read-only settings forms. Keep entries in arrays so a duplicate name

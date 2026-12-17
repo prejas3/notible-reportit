@@ -54,8 +54,8 @@ The plugin reformats presentation, never substance:
   regardless of the app theme.
 - Serif body (Georgia), sans headings.
 - The cover and contents start on separate pages. Contents can span several
-  pages. **Each note on a new page** is the default. Choose **Continuous flow**
-  below the selected notes to let the next heading follow the previous note
+  pages. **Each note on a new page** is the default. Turn it off
+  under **Report details** or **Page layout** to let the next heading follow the previous note
   on the same sheet. ReportIt remembers this choice for the current session.
 - Section header: the note's title, and its type in small grey letters.
 - No `props` — no status, dates or assignee. Title and body only.
@@ -119,11 +119,11 @@ Choose notes, tasks or issues, set a title, then choose Generate report and chec
 ## Document Builder v2
 
 1. Open ReportIt → Document. Choose **Start with an example** to open Weather journal with two built-in observations. Preview it and print to PDF without creating notes. For your own document, enter a title and choose **+ Empty chapter**.
-2. Find notes by title or narrow the list by workspace, project and folder. Drag a note before a row or use + to append it. Use the arrows to reorder or indent. Moving a chapter moves its children. Each repeat prints in full and follows the original note even if you rename it.
+2. Find notes by title or narrow the list by workspace, project and folder. Drag a note before a row or use + to append it. Open ⋯ to reorder or indent. A checkmark adds another copy. Ctrl K searches the side menu. Moving a chapter moves its children. Each repeat prints in full and follows the original note even if you rename it.
 3. Switch Numbered off for a preface. Its children inherit that choice until you opt in. Chain diagram uses the order of child notes with kind job or zadanie. Use Description note to give a chapter its own text.
-4. Open **Templates**, choose job and create a template. Add a row, name it Observation and choose body as its source. Check the sample. Each note kind has one template per document. Without one you get the note text. Under **Properties to show**, choose properties to print under each note's heading.
-5. Under **Profiles**, add a profile and use Add hiding rule. Hide a row, a heading with its content, notes matching a property, a property itself, or a block type such as code (all or one language), images or tables. A count of zero appears in orange. Full includes everything. Check the preview after switching profiles. Lines mentioning a hidden note title can also disappear.
-6. In **Cover, contents and history**, click a part to omit or restore it. Use the arrows to change the order. Contents depth limits the headings listed. Choose an ordinary history note with a Markdown table. Use four columns in this order.
+4. Open **Templates**, choose job and create a template. Add a row, name it Observation and choose body as its source. Check the sample. Each note kind has one template per document. Without one you get the note text. Under **Properties**, choose properties to print under each note's heading.
+5. Under **Profiles**, add a profile and turn on its hiding rules, grouped as Blocks, Properties, and Rows and headings. Each rule shows how many notes it matches; turn it off to remove it. Hide a row, a heading with its content, notes matching a property, a property itself, or a block type such as code (all or one language), images or tables. A count of zero appears in orange. Full includes everything. Check the preview after switching profiles. Lines mentioning a hidden note title can also disappear.
+6. In **Cover & contents**, click a part to omit or restore it. Use the arrows to change the order. Contents depth limits the headings listed. In **Change history**, choose an ordinary history note with a Markdown table. Use four columns in this order.
 
 | Version | Date | Author | Comment |
 | --- | --- | --- | --- |
@@ -146,11 +146,11 @@ Wybierz notatki, zadania lub zgłoszenia, podaj tytuł i wygeneruj raport. Spraw
 ## Kreator dokumentów v2
 
 1. Otwórz ReportIt → Dokument. **Zacznij od przykładu** otwiera Dziennik pogody z dwiema obserwacjami. Możesz wyświetlić podgląd i wydrukować dokument do PDF bez tworzenia notatek. Aby zacząć samodzielnie, wpisz tytuł i kliknij **+ Pusty rozdział**.
-2. Szukaj po tytule lub filtruj według obszaru roboczego, projektu i folderu. Przeciągnij notatkę przed wybrany wiersz albo dodaj ją na końcu przyciskiem +. Strzałkami zmienisz kolejność i wcięcie. Rozdział przenosi się razem z zawartością. Powtórzenie drukuje się w całości. Zmiana tytułu nie zrywa połączenia.
+2. Szukaj po tytule lub filtruj według obszaru roboczego, projektu i folderu. Przeciągnij notatkę przed wybrany wiersz albo dodaj ją na końcu przyciskiem +. W menu ⋯ zmienisz kolejność i wcięcie. Znacznik wyboru dodaje kolejną kopię. Ctrl K przeszukuje menu boczne. Rozdział przenosi się razem z zawartością. Powtórzenie drukuje się w całości. Zmiana tytułu nie zrywa połączenia.
 3. Wybierz Bez numeru dla wstępu. Pozycje podrzędne dziedziczą ten wybór, ale możesz włączyć numerację osobno. Diagram łańcucha pokazuje kolejność zadań z właściwością kind równą job lub zadanie. Notatka z opisem dodaje tekst do rozdziału.
-4. W sekcji **Szablony** wybierz job, utwórz szablon i dodaj wiersz Obserwacja ze źródłem body. Sprawdź przykład. Jeden szablon dotyczy wszystkich notatek danego rodzaju w dokumencie. Bez szablonu drukuje się tekst. W sekcji **Właściwości do pokazania** wybierz właściwości drukowane pod nagłówkiem każdej notatki.
-5. W sekcji **Profile** utwórz profil. Dodaj regułę ukrywania wiersza, nagłówka z treścią, notatki według wartości właściwości, samej właściwości albo typu bloku, np. kodu (całego lub w jednym języku), obrazów czy tabel. Pomarańczowe zero oznacza brak dopasowań. Profil Pełny pokazuje wszystko. Sprawdź podgląd po zmianie profilu. Mogą zniknąć także wiersze z tytułem ukrytej notatki.
-6. W sekcji **Okładka, spis treści i historia** klikaj nazwy części, aby je ukryć lub przywrócić. Strzałki zmieniają kolejność. Głębokość spisu ogranicza liczbę poziomów. Wybierz notatkę z tabelą Markdown o czterech kolumnach w kolejności wersja, data, autor, komentarz. Okładka pobiera wersję z ostatniego wiersza, chyba że podasz własną. Sprawdź profil i podgląd. Brakującą notatkę przywróć lub usuń ze struktury przed eksportem.
+4. W sekcji **Szablony** wybierz job, utwórz szablon i dodaj wiersz Obserwacja ze źródłem body. Sprawdź przykład. Jeden szablon dotyczy wszystkich notatek danego rodzaju w dokumencie. Bez szablonu drukuje się tekst. W sekcji **Właściwości** wybierz właściwości drukowane pod nagłówkiem każdej notatki.
+5. W sekcji **Profile** utwórz profil i włącz jego reguły ukrywania, pogrupowane jako Bloki, Właściwości oraz Wiersze i nagłówki. Każda reguła pokazuje liczbę dopasowanych notatek; wyłączenie usuwa regułę. Reguła ukrywa wiersz, nagłówek z treścią, notatki według wartości właściwości, samą właściwość albo typ bloku, np. kod (cały lub w jednym języku), obrazy czy tabele. Pomarańczowe zero oznacza brak dopasowań. Profil Pełny pokazuje wszystko. Sprawdź podgląd po zmianie profilu. Mogą zniknąć także wiersze z tytułem ukrytej notatki.
+6. W sekcji **Okładka i spis treści** klikaj nazwy części, aby je ukryć lub przywrócić. Strzałki zmieniają kolejność. Głębokość spisu ogranicza liczbę poziomów. W sekcji **Historia zmian** wybierz notatkę z tabelą Markdown o czterech kolumnach w kolejności wersja, data, autor, komentarz. Okładka pobiera wersję z ostatniego wiersza, chyba że podasz własną. Sprawdź profil i podgląd. Brakującą notatkę przywróć lub usuń ze struktury przed eksportem.
 
 **Wstaw typowe wiersze** dodaje właściwości i nagłówki z notatek wybranego rodzaju umieszczonych w dokumencie. Usuń zbędne wiersze i oznacz jako opcjonalne te, które czasem są puste. Źródło body zawiera wszystkie sekcje. **Kopiuj szablony z…** dodaje brakujące rodzaje i zachowuje istniejące szablony. W podglądzie kliknij nagłówek w strukturze, aby przejść do strony, albo wybierz **Pełna szerokość**, aby ukryć strukturę.
 
@@ -161,6 +161,8 @@ Dokument, szablony i profile zapisują się automatycznie w bazie, razem trafiaj
 Rozwiń tę sekcję i wybierz Importuj przy dokumencie z wersji 0.2 lub 0.3. Import zachowuje poziomy, szablony i profile. Odnośniki zmieniają się w identyfikatory, odsyłacze w pełne powtórzenia. Popraw zgłoszone błędy w oryginałach i spróbuj ponownie. Po imporcie ReportIt wyświetli listę oryginalnych notatek konfiguracyjnych. Nieużywane notatki możesz usunąć samodzielnie. Zachowaj współdzielone szablony.
 
 ## Release notes / Informacje o wydaniu
+
+**0.10.0** · Notes beside the outline, searchable navigation, and profile rules as switches with match counts. / Notatki obok struktury, wyszukiwanie ustawień i reguły profili jako przełączniki z liczbą dopasowań.
 
 **0.9.0** · Documents can print chosen note properties, and profiles can hide block types such as code, images or tables. Columns blocks print as two columns. / Dokumenty mogą drukować wybrane właściwości notatek, a profile ukrywać typy bloków, np. kod, obrazy czy tabele. Bloki kolumn drukują się w dwóch kolumnach.
 
