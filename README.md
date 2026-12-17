@@ -162,6 +162,10 @@ Rozwiń tę sekcję i wybierz Importuj przy dokumencie z wersji 0.2 lub 0.3. Imp
 
 ## Release notes / Informacje o wydaniu
 
+**0.12.0** In either preview choose Export → Word (.docx). Allow field updates when opening to refresh the contents and page numbers; in LibreOffice Writer choose Tools → Update → Update All. Diagrams are embedded as pictures. / W podglądzie wybierz Eksportuj → Word (.docx). Zezwól na aktualizację pól, aby odświeżyć spis treści i numery stron; w LibreOffice Writer wybierz Narzędzia → Aktualizuj → Aktualizuj wszystko.
+
+In Outline → Notes, use the filter beside search to combine type, workspace, project and folder. Search long lists, remove a chip or clear all. Tasks, issues and custom types with content can join notes in the outline.
+
 **0.11.0** In preview, use the ReportIt arrow to return, switch modes in the header, or choose Export beside Print. Show outline and Full width sit beside zoom. Ctrl+0 restores the default view. Folded diagrams keep connector labels together at the top of the second column. Quick report and Document Builder preserve adjacent note paragraphs in preview, PDF and Markdown. Use two trailing spaces or a backslash for a line break within a paragraph.
 
 **0.11.0** · Export → Markdown (.md) in the preview saves the document as the chosen profile shows it: title, cover lines, linked contents, numbered chapters, chosen properties, Mermaid and code fences, tables, task lists and change history. With pictures it saves a .zip holding the .md and an assets folder. Notible's Markdown import opens the file; links in the contents work on GitHub. / Eksportuj → Markdown (.md) w podglądzie zapisuje dokument tak, jak pokazuje go wybrany profil: tytuł, dane okładki, spis treści z linkami, numerowane rozdziały, wybrane właściwości, bloki Mermaid i kodu, tabele, listy zadań i historię zmian. Z obrazami zapisuje plik .zip z dokumentem i folderem assets. Import Markdown w Notible otwiera ten plik, a linki spisu treści działają na GitHubie.

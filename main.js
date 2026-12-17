@@ -407,7 +407,7 @@ export function renderMarkdown(md, noteLines = false) {
         let checked = null;
         const task = content.match(/^\[([ xX])\]\s+(.*)$/);
         if (task) { checked = task[1].toLowerCase() === "x"; content = task[2]; }
-        items.push({ inline: parseInline(content), checked });
+        items.push({ inline: parseInline(content), checked, indent: Math.ceil(m[1].length/2), ordered:/^\d/.test(m[2]), start:parseInt(m[2],10)||1 });
         i += 1;
       }
       blocks.push({ kind: "list", ordered, items, start: ordered ? Number.parseInt(first[2], 10) || 1 : 1 });
@@ -728,6 +728,209 @@ function base64FromBytes(bytes) {
 }
 
 /** One file to save: plain .md, or .zip with assets/ when pictures came along. */
+// WordprocessingML package. Relationships and media belong only to this export.
+export async function wordExportFile(model, uris = new Map()) {
+  const files = [], encoder = new TextEncoder();
+  const xml = (path, data) => files.push({path, bytes:encoder.encode('<?xml version="1.0" encoding="UTF-8"?>'+data)});
+  const escape = value => String(value ?? "").toWellFormed().replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/g,"")
+    .replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
+  const ns = "http://schemas.openxmlformats.org/";
+  const rel = ns+"officeDocument/2006/relationships";
+  const attrs = ' xmlns:w="'+ns+'wordprocessingml/2006/main" xmlns:r="'+rel+'"';
+  const relationships = body => '<Relationships xmlns="'+ns+'package/2006/relationships">'+body+'</Relationships>';
+  const links = [];
+  function link(type,target,external=false) {
+    const id = "rId"+(links.length+1);
+    links.push('<Relationship Id="'+id+'" Type="'+rel+'/'+type+'" Target="'+escape(target)+'"'+(external?' TargetMode="External"':'')+'/>');
+    return id;
+  }
+  const parts = {document:"document.main",styles:"styles",settings:"settings",footer:"footer",numbering:"numbering"};
+  xml("[Content_Types].xml",'<Types xmlns="'+ns+'package/2006/content-types">'+
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'+
+    '<Default Extension="png" ContentType="image/png"/>'+
+    Object.entries(parts).map(([name,type])=>'<Override PartName="/word/'+name+'.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.'+type+'+xml"/>').join("")+'</Types>');
+  link("officeDocument","word/document.xml");
+  xml("_rels/.rels",relationships(links.pop()));
+  for(const name of ["styles","settings","numbering"]) link(name,name+".xml");
+  const footer = link("footer","footer.xml");
+  xml("word/settings.xml",'<w:settings'+attrs+'><w:updateFields w:val="true"/>'+
+    // Without it Word opens the file in Compatibility Mode (Word 2007).
+    '<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>');
+  xml("word/footer.xml",'<w:ftr'+attrs+'><w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:fldSimple w:instr="PAGE"/></w:p></w:ftr>');
+
+  function style(id,size,props="",format="",name=id) {
+    return '<w:style w:type="paragraph" w:styleId="'+id+'"><w:name w:val="'+name+'"/>'+
+      (id==="Normal"?"":'<w:basedOn w:val="Normal"/>')+'<w:qFormat/><w:pPr>'+props+
+      '</w:pPr><w:rPr>'+format+'<w:sz w:val="'+size+'"/></w:rPr></w:style>';
+  }
+  const mono = '<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/>';
+  const headings = Array.from({length:9},(_,i)=>style("Heading"+(i+1),Math.max(22,36-i*4),
+    '<w:keepNext/><w:spacing w:before="240"/><w:outlineLvl w:val="'+i+'"/>','<w:b/>',"heading "+(i+1)));
+  // A note's own headings look like headings but stay out of the outline, so
+  // Word's contents lists the chapters the PDF contents lists.
+  const noteHeadings = Array.from({length:9},(_,i)=>style("NoteHeading"+(i+1),Math.max(22,36-i*4),
+    '<w:keepNext/><w:spacing w:before="240"/><w:outlineLvl w:val="9"/>','<w:b/>',"Note heading "+(i+1)));
+  xml("word/styles.xml",'<w:styles'+attrs+'>'+style("Normal",22,'<w:spacing w:after="120"/>')+
+    style("Title",52,"","<w:b/>")+style("Quote",22,'<w:ind w:left="540"/>','<w:i/>')+
+    style("Source",18,'<w:shd w:fill="EEF1F4"/><w:spacing w:after="0"/>',mono)+
+    style("Metadata",18)+style("Caption",18,"","<w:b/>")+headings.join("")+noteHeadings.join("")+
+    '<w:style w:type="character" w:styleId="InlineCode"><w:name w:val="Inline Code"/><w:rPr>'+mono+'</w:rPr></w:style></w:styles>');
+  const run = (text,format="") => '<w:r>'+(format?'<w:rPr>'+format+'</w:rPr>':'')+
+    '<w:t xml:space="preserve">'+escape(text).replace(/\r?\n/g,'</w:t><w:br/><w:t xml:space="preserve">')+'</w:t></w:r>';
+  const para = (body,id="Normal",props="") => '<w:p><w:pPr><w:pStyle w:val="'+id+'"/>'+props+'</w:pPr>'+body+'</w:p>';
+  const marks = {strong:"<w:b/>",em:"<w:i/>",hl:'<w:highlight w:val="yellow"/>',code:'<w:rStyle w:val="InlineCode"/>'};
+  const inline = spans => (spans??[]).map(s=>{
+    if(s.kind==="break") return "<w:r><w:br/></w:r>";
+    if(s.kind==="link" && /^(https?:\/\/|mailto:)/i.test(s.href))
+      return '<w:hyperlink r:id="'+link("hyperlink",s.href,true)+'">'+run(s.text,'<w:u w:val="single"/>')+'</w:hyperlink>';
+    return run(s.text,marks[s.kind]);
+  }).join("");
+  function table(rows,header=false) {
+    const count=Math.max(0,...rows.map(row=>row.length));
+    if(!count) return "";
+    const width=Math.floor(9800/count);
+    return '<w:tbl><w:tblPr><w:tblW w:w="9800" w:type="dxa"/></w:tblPr><w:tblGrid>'+
+      ('<w:gridCol w:w="'+width+'"/>').repeat(count)+'</w:tblGrid>'+rows.map((row,i)=>
+        '<w:tr>'+Array.from({length:count},(_,j)=>'<w:tc><w:tcPr><w:tcW w:w="'+width+'" w:type="dxa"/>'+
+          (i%2===0?'<w:shd w:fill="EEF1F4"/>':'')+'</w:tcPr>'+para(row[j]??"",header&&!i?"Caption":"Metadata")+'</w:tc>').join("")+'</w:tr>').join("")+'</w:tbl>';
+  }
+
+  let pictures=0;
+  async function picture(uri,alt,diagram) {
+    if(!/^data:image\//i.test(uri)) return "";
+    let width=1,height=1,folded=false;
+    if(typeof Image!=="undefined"){
+      const image=new Image();
+      image.src=uri;
+      await image.decode();
+      width=image.naturalWidth;
+      height=image.naturalHeight;
+      // Reuse the PDF renderer's measured viewBox and safe chain break.
+      const cut=Number(diagram?.dataset.cut);
+      if(diagram?.dataset.height) {
+        width=parseFloat(diagram.style.width);
+        height=Number(diagram.dataset.height);
+      }
+      const fold=cut>0 && cut<height;
+      const fullWidth=width, fullHeight=height;
+      if(fold) {
+        folded=true;
+        width=2*width+32;
+        height=Math.max(cut,fullHeight-cut);
+      }
+      const scale=Math.min(2400/width,3400/height,diagram?4:1);
+      const canvas=document.createElement("canvas");
+      canvas.width=Math.max(1,Math.round(width*scale));
+      canvas.height=Math.max(1,Math.round(height*scale));
+      const ctx=canvas.getContext("2d");
+      if(fold) {
+        // Clip the whole SVG. Source rectangles on percentage-sized SVGs
+        // use a different viewport in WebView2 and can crop out every label.
+        ctx.scale(scale,scale);
+        for(const [x,y,h] of [[0,0,cut],[fullWidth+32,cut,fullHeight-cut]]){
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x,0,fullWidth,h);
+          ctx.clip();
+          ctx.drawImage(image,x,-y,fullWidth,fullHeight);
+          ctx.restore();
+        }
+      } else ctx.drawImage(image,0,0,canvas.width,canvas.height);
+      uri=canvas.toDataURL();
+    }
+    const id=++pictures, path="media/image"+id+".png";
+    files.push({path:"word/"+path,bytes:bytesFromDataUri(uri)});
+    const scale=Math.min(6200000/width,(folded?6800000:8600000)/height);
+    const size=' cx="'+Math.round(width*scale)+'" cy="'+Math.round(height*scale)+'"';
+    const drawing=ns+"drawingml/2006/";
+    return para('<w:r><w:drawing><wp:inline xmlns:wp="'+drawing+'wordprocessingDrawing" xmlns:a="'+drawing+'main" xmlns:pic="'+drawing+'picture">'+
+      '<wp:extent'+size+'/><wp:docPr id="'+id+'" name="Picture '+id+'" descr="'+escape(alt)+'"/>'+
+      '<a:graphic><a:graphicData uri="'+drawing+'picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="'+id+'" name="Picture"/><pic:cNvPicPr/></pic:nvPicPr>'+
+      '<pic:blipFill><a:blip r:embed="'+link("image",path)+'"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'+
+      '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext'+size+'/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>'+
+      '</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>');
+  }
+
+  const abstract=[],numbers=[];
+  function numbering(ordered,start,level) {
+    const id=numbers.length+1;
+    abstract.push('<w:abstractNum w:abstractNumId="'+id+'"><w:lvl w:ilvl="0"><w:start w:val="'+start+'"/>'+
+      '<w:numFmt w:val="'+(ordered?"decimal":"bullet")+'"/><w:lvlText w:val="'+(ordered?"%1.":"•")+'"/>'+
+      '<w:pPr><w:ind w:left="'+(level+1)*480+'" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum>');
+    numbers.push('<w:num w:numId="'+id+'"><w:abstractNumId w:val="'+id+'"/></w:num>');
+    return id;
+  }
+  async function blocks(list,depth,base="Normal") {
+    let out="";
+    for(const b of list??[]){
+      if(b.kind==="para") out+=para(inline(b.inline),base);
+      if(b.kind==="heading") out+=para(inline(b.inline),"NoteHeading"+Math.min(9,depth+Math.max(1,b.level-2)));
+      if(b.kind==="quote") out+=await blocks(b.blocks,depth,"Quote");
+      if(b.kind==="reference") out+=para(run(t("see")+" "+b.label));
+      if(b.kind==="hr") out+=para(run("————————"));
+      if(b.kind==="fields") for(const row of b.rows) out+=para(run(row.label),"Caption")+await blocks(row.blocks,depth,base);
+      if(b.kind==="columns") out+=table([b.cells.map(inline)]);
+      if(b.kind==="table") out+=table([b.head??[],...b.rows].map(row=>row.map(inline)),true);
+      if(b.kind==="list"){
+        const levels=[];
+        for(const item of b.items){
+          const level=Math.min(8,item.indent??0), ordered=item.ordered??b.ordered;
+          levels.length=level+1;
+          if(levels[level]?.ordered!==ordered)
+            levels[level]={ordered,id:numbering(ordered,item.start||b.start||1,level)};
+          const task=item.checked!=null;
+          const prefix=task?run(item.checked?"☑ ":"☐ "):"";
+          out+=para(prefix+inline(item.inline),base,task?'<w:ind w:left="'+(level+1)*480+'"/>':
+            '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="'+levels[level].id+'"/></w:numPr>');
+        }
+      }
+      if(b.kind==="image") out+=await picture(uris.get(b.src),b.alt)||para(run(b.alt));
+      if(b.kind==="code"){
+        const svg=b.lang==="mermaid" && uris.get(DIAGRAM_KEY+b.text);
+        if(svg) {
+          const diagram=renderBlocks([b],uris).querySelector("img");
+          out+=await picture(diagram.src,"Mermaid",diagram);
+        }
+        else {
+          if(b.lang) out+=para(run(b.lang),"Caption");
+          for(const line of b.text.split("\n")) out+=para(run(line),"Source");
+        }
+      }
+    }
+    return out;
+  }
+  const cover=model.cover??{}, sections=model.sections??[];
+  const pageBreak=para('<w:r><w:br w:type="page"/></w:r>');
+  let body="";
+  for(const part of model.parts??(model.coverEnabled===false?["contents","body"]:["cover","contents","body"])){
+    if(part==="cover"){
+      body+=para(run(cover.title||t("Report")),"Title");
+      for(const line of [cover.description,cover.dateText]) if(line) body+=para(run(line));
+      body+=pageBreak;
+    }
+    if(part==="contents" && sections.length){
+      body+=para(run(t("Contents")),"Title")+para('<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>'+
+        '<w:r><w:instrText xml:space="preserve"> TOC \\o "1-9" \\h \\z \\u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>');
+      for(const index of model.targets??sections.keys()) body+=para(run((sections[index]??model.history)?.title));
+      body+=para('<w:r><w:fldChar w:fldCharType="end"/></w:r>')+pageBreak;
+    }
+    if(part==="history" && model.history) body+=para(run(model.history.title),"Heading1")+await blocks(model.history.blocks,1);
+    if(part==="body") for(const section of sections){
+      const depth=Math.min(9,section.depth||1);
+      body+=para(run(section.title),"Heading"+depth);
+      if(section.type) body+=para(run(section.type),"Metadata");
+      body+=table((section.properties??[]).map(p=>[run(p.label),run(p.value)]));
+      body+=await blocks(section.blocks,depth);
+    }
+  }
+  xml("word/numbering.xml",'<w:numbering'+attrs+'>'+abstract.join("")+numbers.join("")+'</w:numbering>');
+  xml("word/document.xml",'<w:document'+attrs+'><w:body>'+body+'<w:sectPr><w:footerReference w:type="default" r:id="'+footer+'"/>'+
+    '<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1020" w:right="1020" w:bottom="1587" w:left="1020" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr></w:body></w:document>');
+  xml("word/_rels/document.xml.rels",relationships(links.join("")));
+  const name=(String(cover.title??"").replace(/[\\/:*?"<>|\u0000-\u001f]/g,"_").trim()||t("Report")).slice(0,120);
+  return {filename:name+".docx",mime:"application/vnd.openxmlformats-officedocument.wordprocessingml.document",base64:base64FromBytes(zipFiles(files))};
+}
+
 export function markdownExportFile(model, dataUris, baseName) {
   const { markdown, assets } = markdownFromModel(model, dataUris);
   const name = (String(baseName ?? "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim() || t("Report")).slice(0, 120);
@@ -2097,7 +2300,8 @@ function mountSurface(context, { container }) {
     const exportMenu = el("div", { className: "ri-document-menu ri-export-menu", popover: "auto" });
     const exportFormats = [
       { id: "pdf", label: t("PDF (print)…"), run: () => printBtn.click() },
-      { id: "markdown", label: t("Markdown (.md)"), run: () => exportMarkdown() },
+      { id: "word", label: t("Word (.docx)"), run: () => saveExport(true) },
+      { id: "markdown", label: t("Markdown (.md)"), run: () => saveExport(false) },
     ];
     exportMenu.append(...exportFormats.map((format) => {
       const item = el("button", { type: "button", className: "reportit-chip", textContent: format.label,
@@ -2113,10 +2317,10 @@ function mountSurface(context, { container }) {
       exportMenu.style.right = "auto";
     });
     exportMenu.ontoggle = () => { if (exportMenu.matches(":popover-open")) exportMenu.querySelector("button")?.focus(); };
-    async function exportMarkdown() {
+    async function saveExport(word) {
       if (!exportSource) return;
       try {
-        const file = markdownExportFile(exportSource.model, exportSource.uris, exportSource.model.cover?.title);
+        const file = word ? await wordExportFile(exportSource.model,exportSource.uris) : markdownExportFile(exportSource.model, exportSource.uris, exportSource.model.cover?.title);
         const path = await context.ui.exportBinaryAs(file.filename, file.base64, file.mime);
         if (path && !disposed) context.ui.notice(t("Saved to {path}", { path }));
       } catch (cause) {
@@ -2686,7 +2890,7 @@ const styles = `
 
 /* Notes beside the outline. */
 .ri-docs .ri-note { display:flex; flex-wrap:nowrap; align-items:center; gap:10px; }
-.ri-docs .ri-note > svg { color:var(--notible-muted); }
+.ri-docs .ri-note > small { max-width:32%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--notible-muted); }
 .ri-docs .ri-note.ri-used > svg { color:var(--notible-accent); }
 .ri-docs .ri-note strong { min-width:0; flex:1; font-weight:500; }
 .ri-heading .rp-note, .ri-entry strong, .ri-note strong { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
@@ -2933,7 +3137,7 @@ export default {
   manifest: {
     id: "notible.reportit",
     name: "ReportIt",
-    version: "0.11.0",
+    version: "0.12.0",
     apiVersion: "1.31",
     description: "Create a quick PDF report or build a reusable document from notes, templates and reader profiles.",
     author: "Notible",
@@ -3844,7 +4048,7 @@ export function documentPanel(context, pool) {
   const updateNotes = rows => {
     pool = rows;
     lookup = new Map(liveNotes([...(doc?.samples ?? []), ...rows]).map(o => [o.id, o]));
-    notes = [...lookup.values()].filter(o => o.type === "note" && !documentSource(o).fields.reportit);
+    notes = [...lookup.values()].filter(o => (o.type === "note" || o.content != null && !["space","project","folder"].includes(o.type)) && !documentSource(o).fields.reportit);
   };
   updateNotes(pool);
   let pending = Promise.resolve();
@@ -4061,13 +4265,13 @@ export function documentPanel(context, pool) {
         const owner = lookup.get(p);
         p = owner?.parentId ?? owner?.parent_id;
       }
-      if ([...filters.values()].some(id => !ancestors.has(id))) continue;
+      if ([...filters].some(([key,id]) => key === "type" ? note.type !== id : !ancestors.has(id))) continue;
       const fields = documentSource(note).fields;
       // NO-388: custom properties by their label, never the internal custom_* key.
       const props = Object.entries(fields).filter(([k,v]) => k !== "kind" && !structuralField(k) && ["string","number"].includes(typeof v))
         .slice(0, 3).map(([k,v]) => propertyLabel(fields, k) + ": " + v).join(" · ");
       const used = numbers.has(note.id);
-      const entry = row(icon("note"), el("strong", { textContent: note.title }),
+      const entry = row(el("small",{textContent:typeLabel(note.type)}), el("strong", { textContent: note.title }),
         button(used && !describe ? "✓" : "+", () => add(note), t("Add note") + " · " + note.title));
       entry.classList.add("ri-note");
       entry.title = [note.title, fields.kind ?? note.type, props,
@@ -4081,19 +4285,57 @@ export function documentPanel(context, pool) {
   }
   search.oninput = drawList;
   function drawLibrary() {
-    const filterRow = row();
-    for (const [type, name] of [["project",t("Project")],["space",t("Workspace")],["folder",t("Folder")]]) {
-      const value = filters.get(type);
-      const menu = el("details", {}, [el("summary", { textContent: lookup.get(value)?.title ?? name })]);
-      const choose = id => { if (id) filters.set(type,id); else filters.delete(type); drawLibrary(); };
-      menu.append(button(t("All"), () => choose()));
-      for (const o of lookup.values()) if (o.type === type) menu.append(button(o.title, () => choose(o.id)));
-      filterRow.append(menu);
+    const menu=el("div",{className:"ri-search-menu",popover:"auto"});
+    const toggle=el("button",{type:"button",className:"ri-filter-button",ariaLabel:t("Filter")},[icon("filter")]);
+    toggle.popoverTargetElement=menu;
+    search.classList.add("reportit-search");
+    const bar=el("div",{className:"reportit-filters"},[icon("search"),search,toggle,menu]);
+    keepPlaced(menu,()=>{
+      const rect=bar.getBoundingClientRect();
+      menu.style.left=Math.max(8,Math.min(rect.left,innerWidth-308))+"px";
+      menu.style.top=rect.bottom+4+"px";
+      menu.style.maxHeight=Math.max(100,innerHeight-rect.bottom-16)+"px";
+    });
+    const active=row();
+    const chip=(name,action)=>el("button",{type:"button",className:"reportit-chip",textContent:name,onclick:action});
+    for (const [type,name] of [["type",t("Type")],["space",t("Workspace")],["project",t("Project")],["folder",t("Folder")]]) {
+      const options=type==="type" ? new Map(notes.map(n=>[n.type,typeLabel(n.type)]))
+        : new Map([...lookup.values()].filter(o=>o.type===type).map(o=>[o.id,o.title]));
+      const value=filters.get(type);
+      const choose=id=>{
+        if(id) filters.set(type,id); else filters.delete(type);
+        drawLibrary();
+      };
+      if(value) active.append(chip(name+" · "+(options.get(value)??"—")+" ×",()=>choose()));
+      if(!options.size) continue;
+      const group=col(), choices=row();
+      group.append(label(name));
+      choices.style.cssText="max-height:112px;overflow:auto;display:flex;flex-wrap:wrap;gap:5px";
+      const query=input(name);
+      query.setAttribute("aria-label",name);
+      if(options.size>8) group.append(query);
+      const sorted=[...options].sort((a,b)=>a[1].localeCompare(b[1]));
+      query.oninput=()=>{
+        choices.replaceChildren();
+        for(const [id,title] of [["",t("All")],...sorted]){
+          if(id && !title.toLocaleLowerCase().includes(query.value.trim().toLocaleLowerCase())) continue;
+          const item=chip(title,()=>choose(id));
+          item.dataset.on=(value??"")===id?"yes":"no";
+          choices.append(item);
+        }
+      };
+      query.oninput();
+      group.append(choices);
+      menu.append(group);
     }
-    const filter=el("details",{open:!!filters.size},[el("summary",{textContent:t("Filter")}),filterRow]);
     const head=label(t("Notes"));
     head.append(el("span",{className:"reportit-count",textContent:String(notes.length)}));
-    library.replaceChildren(head,row(search,filter),list);
+    library.replaceChildren(head,bar);
+    if(filters.size) {
+      active.append(chip(t("Clear all"),()=>{filters.clear();drawLibrary();}));
+      library.append(active);
+    }
+    library.append(list);
     if(describe) library.prepend(hint(describe==="history"?t("Choose the history note"):t("Choose a description note")));
     drawList();
   }
