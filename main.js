@@ -159,7 +159,7 @@ const MARK_ORDER = ["**", "__", "~~", "==", "*"];
 
 function inlineFromNode(node) {
   if (!node || typeof node !== "object") return "";
-  if (node.type === "hardBreak") return "\n";
+  if (node.type === "hardBreak") return "  \n";
   if (typeof node.text !== "string") return "";
   const delims = new Set();
   for (const mark of Array.isArray(node.marks) ? node.marks : []) {
@@ -306,7 +306,7 @@ export function splitInlineImages(lines) {
 /** One markdown string → Block[]. Minimal by design: the constructs a note
  *  actually carries, everything else degrading to paragraph text rather than
  *  throwing. */
-export function renderMarkdown(md) {
+export function renderMarkdown(md, noteLines = false) {
   const lines = splitInlineImages(String(md ?? "").replace(/\r\n?/g, "\n").split("\n"));
   const blocks = [];
   let i = 0;
@@ -366,7 +366,7 @@ export function renderMarkdown(md) {
         inner.push(lines[i].replace(/^\s*>\s?/, ""));
         i += 1;
       }
-      blocks.push({ kind: "quote", blocks: renderMarkdown(inner.join("\n")) });
+      blocks.push({ kind: "quote", blocks: renderMarkdown(inner.join("\n"), noteLines) });
       continue;
     }
 
@@ -422,10 +422,21 @@ export function renderMarkdown(md) {
     const startsBlock = (s) => isBlank(s) || /^(#{1,6}\s|\s*>|\s*(`{3,}|~{3,})|:::\s+columns\s*$)/.test(s) || !!listMatch(s) || /^\s*([-*_])(\s*\1){2,}\s*$/.test(s) || standaloneImage(s);
     const para = [];
     while (i < lines.length && !startsBlock(lines[i]) && !tableStart(i)) {
-      para.push(lines[i].trim());
-      i += 1;
+      const line = lines[i++];
+      para.push(line);
+      // Core stores adjacent paragraphs one line apart. Keep explicit hard breaks inline.
+      if (noteLines && !/(?: {2}|(?<!\\)\\)$/.test(line)) break;
     }
-    blocks.push({ kind: "para", inline: parseInline(para.join(" ")) });
+    if (!noteLines) {
+      blocks.push({ kind: "para", inline: parseInline(para.map(line => line.trim()).join(" ")) });
+      continue;
+    }
+    const inline = [];
+    for (const [index, line] of para.entries()) {
+      if (index) inline.push({ kind: "break" });
+      inline.push(...parseInline((index + 1 < para.length ? line.replace(/\\$/, "") : line).trim()));
+    }
+    blocks.push({ kind: "para", inline });
   }
 
   return blocks;
@@ -488,6 +499,7 @@ export function reportModel({ title, description, dateText, sections, footer, co
   const list = Array.isArray(sections) ? sections : [];
   const normalized = list.map((s) => ({
     title: String(s.title ?? "").trim() || t("Untitled"),
+    ...(s.number != null ? {number:s.number} : {}),
     ...(s.depth ? {depth:s.depth} : {}),
     type: String(s.type ?? ""),
     blocks: Array.isArray(s.blocks) ? s.blocks : [],
@@ -518,6 +530,213 @@ export function reportModel({ title, description, dateText, sections, footer, co
   };
 }
 
+// ---------------------------------------------------------------- Markdown export
+// NO-397: the same model the PDF prints (profile already applied) as one
+// GitHub-flavoured Markdown file that Notible's own import reads back. Pictures
+// go to assets/ beside it, so a document with pictures is saved as a .zip.
+
+/** GitHub's heading anchor: lower case, punctuation dropped, spaces to dashes,
+ *  a repeat gets -1, -2. One slugger per file, fed every heading in order. */
+export function markdownSlugger() {
+  const seen = new Map();
+  return (text) => {
+    const base = String(text ?? "").toLowerCase().trim()
+      .replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "").replace(/ /g, "-");
+    let slug = base;
+    while (seen.has(slug)) {
+      seen.set(base, seen.get(base) + 1);
+      slug = base + "-" + seen.get(base);
+    }
+    seen.set(slug, 0);
+    return slug;
+  };
+}
+
+/** Text stays as written unless, unescaped, it would read as formatting:
+ *  Notible's editor shows Markdown source, so every escape is visible there. */
+function mdEscape(value) {
+  const text = String(value ?? "");
+  const read = parseInline(text);
+  if (read.length === 1 && read[0].kind === "text" && read[0].text === text && !/<|\[[^\]]*\]\(/.test(text)) return text;
+  return text.replace(/[\\`*_[\]<]/g, "\\$&").replace(/=(?==)/g, "\\=");
+}
+
+function mdInline(inline, cell = false) {
+  // Escaped text comes back as one span per character: judge the run as a whole.
+  const spans = [];
+  for (const span of Array.isArray(inline) ? inline : []) {
+    const last = spans.at(-1);
+    if (span.kind === "text" && last?.kind === "text") last.text += String(span.text ?? "");
+    else spans.push({ ...span });
+  }
+  const out = spans.map((span) => {
+    const text = String(span.text ?? "");
+    if (span.kind === "break") return "  \n";
+    if (span.kind === "strong") return "**" + mdEscape(text) + "**";
+    if (span.kind === "em") return "*" + mdEscape(text) + "*";
+    if (span.kind === "hl") return "==" + mdEscape(text) + "==";
+    if (span.kind === "code") {
+      const ticks = "`".repeat(Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length)) + 1);
+      const pad = /^`|`$/.test(text) ? " " : "";
+      return ticks + pad + text + pad + ticks;
+    }
+    if (span.kind === "link") {
+      const href = /[\s()<>]/.test(span.href) ? "<" + String(span.href).replace(/[<>]/g, encodeURIComponent) + ">" : span.href;
+      return "[" + mdEscape(text) + "](" + href + ")";
+    }
+    return mdEscape(text);
+  }).join("");
+  return cell ? out.replace(/\|/g, "\\|") : out;
+}
+
+/** A paragraph must not start a block it never was (a heading, a list item). */
+const mdLine = (text) => text.replace(/^(\s*)(#{1,6}(?=\s)|[-+*](?=\s)|>|~~~|---|:::|```)/, "$1\\$2").replace(/^(\s*\d+)([.)])(?=\s)/, "$1\\$2");
+
+function mdFence(text, lang = "") {
+  const ticks = "`".repeat(Math.max(3, ...(String(text).match(/`{3,}/g) ?? []).map((run) => run.length + 1)));
+  return ticks + lang + "\n" + String(text ?? "") + "\n" + ticks;
+}
+
+export function markdownFromModel(model, dataUris = new Map()) {
+  const slug = markdownSlugger();
+  const assets = new Map();
+  const anchors = [];
+  const out = [];
+  const heading = (level, text) => {
+    const shown = String(text ?? "").replace(/\s+/g, " ").trim();
+    const anchor = slug(shown);
+    out.push("#".repeat(Math.min(6, Math.max(1, level))) + " " + mdEscape(shown));
+    return anchor;
+  };
+  function blocks(list, base) {
+    const parts = [];
+    for (const block of Array.isArray(list) ? list : []) {
+      if (block.kind === "heading") {
+        const level = Math.min(6, base + Math.max(1, (block.level || 3) - 2));
+        const text = (block.inline ?? []).map((span) => span.text ?? "").join("");
+        slug(text);
+        parts.push("#".repeat(level) + " " + mdInline(block.inline));
+      } else if (block.kind === "para") parts.push(mdLine(mdInline(block.inline)));
+      else if (block.kind === "list") {
+        parts.push((block.items ?? []).map((item, i) => {
+          const marker = block.ordered ? (Number(block.start) || 1) + i + ". " : "- ";
+          const box = item.checked === true ? "[x] " : item.checked === false ? "[ ] " : "";
+          return marker + box + mdInline(item.inline);
+        }).join("\n"));
+      } else if (block.kind === "code") parts.push(mdFence(block.text, block.lang ?? ""));
+      else if (block.kind === "quote") parts.push(blocks(block.blocks, base).join("\n\n").split("\n").map((line) => line ? "> " + line : ">").join("\n"));
+      else if (block.kind === "reference") parts.push(t("see") + " [" + mdEscape(block.label) + "](#" + "\u0000ref" + block.target + "\u0000)");
+      else if (block.kind === "fields") {
+        for (const row of block.rows ?? []) {
+          const inner = blocks(row.blocks, base);
+          if (inner.length === 1 && row.blocks[0]?.kind === "para") parts.push("**" + mdEscape(row.label) + ":** " + inner[0]);
+          else parts.push("**" + mdEscape(row.label) + ":**", ...inner);
+        }
+      } else if (block.kind === "table") {
+        const width = Math.max(block.head?.length ?? 0, ...(block.rows ?? []).map((r) => r.length));
+        if (!width) continue;
+        const cells = (row) => "| " + Array.from({ length: width }, (_, c) => mdInline(row?.[c], true) || " ").join(" | ") + " |";
+        const rule = "| " + Array.from({ length: width }, (_, c) => ({ center: ":---:", right: "---:" })[block.align?.[c]] ?? "---").join(" | ") + " |";
+        parts.push([cells(block.head), rule, ...(block.rows ?? []).map(cells)].join("\n"));
+      } else if (block.kind === "columns") for (const cell of block.cells ?? []) parts.push(mdLine(mdInline(cell)));
+      else if (block.kind === "hr") parts.push("---");
+      else if (block.kind === "image") {
+        const src = String(block.src ?? ""), uri = dataUris?.get?.(src);
+        const alt = mdEscape(block.alt ?? "");
+        if (uri && MEDIA_REF.test(src)) {
+          const path = "assets/" + src.slice(6);
+          assets.set(path, uri);
+          parts.push("![" + alt + "](" + path + ")");
+        } else if (/^https?:\/\//i.test(src)) parts.push("![" + alt + "](<" + src.replace(/[<>]/g, encodeURIComponent) + ">)");
+        else parts.push("*" + mdEscape(t("[image unavailable: {name}]", { name: block.alt || t("unnamed") })) + "*");
+      }
+    }
+    return parts;
+  }
+  const cover = model.cover ?? {};
+  heading(1, cover.title || t("Report"));
+  const order = model.parts ?? (model.coverEnabled === false ? ["contents", "body"] : ["cover", "contents", "body"]);
+  const sections = model.sections ?? [];
+  const targets = model.targets ?? sections.map((_, i) => i);
+  for (const part of order) {
+    if (part === "cover") {
+      const lines = [cover.description, cover.dateText].map((v) => String(v ?? "").trim()).filter(Boolean);
+      if (lines.length) out.push(lines.map((line) => "> " + mdEscape(line)).join("\n>\n"));
+    } else if (part === "contents" && targets.length) {
+      heading(2, t("Contents"));
+      out.push(() => targets.map((i) => {
+        const section = sections[i] ?? model.history;
+        const depth = Math.max(0, (section?.depth || 1) - 1);
+        return "  ".repeat(depth) + "- [" + mdEscape(section?.title) + "](#" + (anchors[i] ?? "") + ")";
+      }).join("\n"));
+    } else if (part === "history" && model.history) {
+      anchors[sections.length] = heading(2, model.history.title);
+      out.push(...blocks(model.history.blocks, 2));
+    } else if (part === "body") {
+      sections.forEach((section, i) => {
+        const level = Math.min(6, 1 + (section.depth || 1));
+        anchors[i] = heading(level, section.title);
+        const meta = [section.type ? "*" + mdEscape(section.type) + "*" : "",
+          ...(section.properties ?? []).map((p) => "**" + mdEscape(p.label) + ":** " + mdEscape(p.value))].filter(Boolean);
+        if (meta.length) out.push(meta.join(" · "));
+        out.push(...blocks(section.blocks, level));
+      });
+    }
+  }
+  const markdown = out.map((part) => typeof part === "function" ? part() : part).join("\n\n")
+    .replace(/\u0000ref(\d+)\u0000/g, (_, i) => anchors[i] ?? "") + "\n";
+  return { markdown, assets: [...assets].map(([path, uri]) => ({ path, uri })) };
+}
+
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+/** A .zip with stored (uncompressed) entries: enough for one Markdown file
+ *  and its pictures, which are compressed already. */
+export function zipFiles(files) {
+  const enc = new TextEncoder(), chunks = [], central = [];
+  let offset = 0;
+  const u16 = (v) => [v & 255, (v >>> 8) & 255];
+  const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+  for (const { path, bytes } of files) {
+    const name = enc.encode(path);
+    let crc = 0xffffffff;
+    for (const b of bytes) crc = CRC_TABLE[(crc ^ b) & 255] ^ (crc >>> 8);
+    crc = (crc ^ 0xffffffff) >>> 0;
+    const common = [...u16(20), ...u16(0x800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(bytes.length), ...u32(bytes.length), ...u16(name.length), ...u16(0)];
+    const local = Uint8Array.from([...u32(0x04034b50), ...common]);
+    chunks.push(local, name, bytes);
+    central.push(Uint8Array.from([...u32(0x02014b50), ...u16(20), ...common, ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(offset)]), name);
+    offset += local.length + name.length + bytes.length;
+  }
+  const size = central.reduce((n, c) => n + c.length, 0);
+  const end = Uint8Array.from([...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(files.length), ...u16(files.length), ...u32(size), ...u32(offset), ...u16(0)]);
+  const all = new Uint8Array(offset + size + end.length);
+  let at = 0;
+  for (const part of [...chunks, ...central, end]) { all.set(part, at); at += part.length; }
+  return all;
+}
+
+const bytesFromDataUri = (uri) => Uint8Array.from(atob(String(uri).split(",")[1] ?? ""), (c) => c.charCodeAt(0));
+function base64FromBytes(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+/** One file to save: plain .md, or .zip with assets/ when pictures came along. */
+export function markdownExportFile(model, dataUris, baseName) {
+  const { markdown, assets } = markdownFromModel(model, dataUris);
+  const name = (String(baseName ?? "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim() || t("Report")).slice(0, 120);
+  const text = new TextEncoder().encode(markdown);
+  if (!assets.length) return { filename: name + ".md", mime: "text/markdown", base64: base64FromBytes(text), markdown };
+  const zip = zipFiles([{ path: name + ".md", bytes: text }, ...assets.map((a) => ({ path: a.path, bytes: bytesFromDataUri(a.uri) }))]);
+  return { filename: name + ".zip", mime: "application/zip", base64: base64FromBytes(zip), markdown };
+}
+
 // ---------------------------------------------------------------- the DOM layer
 
 
@@ -534,6 +753,7 @@ function textNode(value) {
 function renderInline(inline) {
   const frag = document.createDocumentFragment();
   for (const span of Array.isArray(inline) ? inline : []) {
+    if (span.kind === "break") { frag.append(document.createElement("br")); continue; }
     if (span.kind === "text") { frag.append(textNode(span.text)); continue; }
     if (span.kind === "link") {
       frag.append(el("a", { className: "rp-link", href: span.href, textContent: span.text, target: "_blank", rel: "noopener noreferrer" }));
@@ -609,8 +829,8 @@ function renderBlocks(blocks, dataUris) {
       if (view && +view[1]>0 && +view[2]>0 && Number.isFinite(+view[2])) {
         img.style.width = view[1]+"px";
         img.dataset.height = view[2];
-        // For a single vertical chain, the middle connector is a safe
-        // column break. Leave branching or unfamiliar SVGs untouched.
+        // For a single vertical chain, leave a short outgoing stub at the
+        // column break, above the edge labels. Leave branching or unfamiliar SVGs untouched.
         if (+view[2] > 1100 && +view[1] < 460) {
           const root = new DOMParser().parseFromString(svg,"image/svg+xml").documentElement;
           const nodes = [...root.querySelectorAll("g.node")].map(n=>{
@@ -623,7 +843,7 @@ function renderBlocks(blocks, dataUris) {
             const mid = Math.ceil(nodes.length/2);
             const bottom = nodes[mid-1].y+nodes[mid-1].height/2;
             const top = nodes[mid].y-nodes[mid].height/2;
-            if (top-bottom>=12) img.dataset.cut = (bottom+top)/2 - Number(root.getAttribute("viewBox").split(/\s+/)[1]);
+            if (top-bottom>=12) img.dataset.cut = (bottom+Math.min(8,(top-bottom)/4)) - Number(root.getAttribute("viewBox").split(/\s+/)[1]);
           }
         }
         img.dataset.font = svg.match(/font-size:\s*([\d.]+)px/)?.[1] || "16";
@@ -819,7 +1039,7 @@ async function renderReport(model, dataUris, measurementHost) {
     const cut = Number(img.dataset.cut);
     // A folded chain is tried here and again on a fresh sheet, before slicing.
     function columns() {
-      const columnScale = Math.min(1,(content.clientWidth-48)/(2*width),space/Math.max(cut,natural-cut));
+      const columnScale = Math.min(1,(content.clientWidth-48)/(2*width),(space-22)/cut,space/(natural-cut));
       if (space>=minimum*natural || columnScale<minimum || !(cut>0 && cut<natural)) return false;
       const pair = el("div",{className:"rp-diagram-columns"});
       for (const [start,end] of [[0,cut],[cut,natural]]) {
@@ -830,6 +1050,12 @@ async function renderReport(model, dataUris, measurementHost) {
         picture.style.transform = "translateY("+(-start*columnScale)+"px)";
         const column = el("div",{className:"rp-diagram-slice"},[picture]);
         column.style.height = (end-start)*columnScale+"px";
+        if (!start) {
+          const viewport = el("div", { className:"rp-outgoing" }, [picture]);
+          viewport.style.height = column.style.height;
+          column.style.height = "auto";
+          column.append(viewport, el("span",{className:"rp-continues",textContent:t("Continues →")}));
+        }
         pair.append(column);
       }
       return place(pair);
@@ -1864,12 +2090,44 @@ function mountSurface(context, { container }) {
     preview.addEventListener("auxclick", activateLink);
     const printBtn = el("button", { type: "button", className: "reportit-print", textContent: t("Print / Save as PDF") });
     const editBtn = el("button", { type: "button", className: "reportit-edit", textContent: t("Edit selection") });
+    // NO-397 EXPORT-FORMATS: one row per format; HTML or DOCX add a row here.
+    let exportSource = null;
+    const exportBtn = el("button", { type: "button", className: "reportit-chip ri-export", textContent: t("Export") });
+    exportBtn.append(icon("chevron"));
+    const exportMenu = el("div", { className: "ri-document-menu ri-export-menu", popover: "auto" });
+    const exportFormats = [
+      { id: "pdf", label: t("PDF (print)…"), run: () => printBtn.click() },
+      { id: "markdown", label: t("Markdown (.md)"), run: () => exportMarkdown() },
+    ];
+    exportMenu.append(...exportFormats.map((format) => {
+      const item = el("button", { type: "button", className: "reportit-chip", textContent: format.label,
+        onclick: () => { exportMenu.hidePopover(); format.run(); } });
+      item.dataset.format = format.id;
+      return item;
+    }));
+    exportBtn.popoverTargetElement = exportMenu;
+    keepPlaced(exportMenu, () => {
+      const rect = exportBtn.getBoundingClientRect();
+      exportMenu.style.top = rect.bottom + 4 + "px";
+      exportMenu.style.left = Math.min(rect.left, innerWidth - 220) + "px";
+      exportMenu.style.right = "auto";
+    });
+    exportMenu.ontoggle = () => { if (exportMenu.matches(":popover-open")) exportMenu.querySelector("button")?.focus(); };
+    async function exportMarkdown() {
+      if (!exportSource) return;
+      try {
+        const file = markdownExportFile(exportSource.model, exportSource.uris, exportSource.model.cover?.title);
+        const path = await context.ui.exportBinaryAs(file.filename, file.base64, file.mime);
+        if (path && !disposed) context.ui.notice(t("Saved to {path}", { path }));
+      } catch (cause) {
+        if (!disposed) context.ui.notice(t("Could not export: {reason}", { reason: String(cause?.message ?? cause) }));
+      }
+    }
     const outline = el("nav", { className: "ri-outline", ariaLabel: t("Document outline") });
     const expand = el("button", {type:"button", className:"reportit-chip"});
     const pages = el("div", {className:"ri-pages"}, [outline, preview]);
     const previewWrap = el("div", { className: "reportit-preview-wrap", hidden: true }, [
-      el("div", { className: "reportit-preview-bar" }, [printBtn, editBtn, expand]),
-      el("p", { className: "rp-note reportit-preview-note" }),
+      el("div", { className: "reportit-preview-bar" }, [editBtn, el("p", { className: "rp-note reportit-preview-note" }), expand]),
       pages,
     ]);
     function showOutline(visible) {
@@ -1921,8 +2179,10 @@ function mountSurface(context, { container }) {
       menu.style.right = Math.max(8,innerWidth-rect.right)+"px";
     });
     scale.popoverTargetElement = menu;
-    expand.after(el("div",{className:"ri-zoom"},[control(t("Zoom out"),"−",()=>step(-10)),scale,
-      control(t("Zoom in"),"+",()=>step(10)),menu]));
+    const zoomGroup = el("div",{className:"ri-zoom"});
+    expand.replaceWith(zoomGroup);
+    zoomGroup.append(expand,control(t("Zoom out"),"−",()=>step(-10)),scale,
+      control(t("Zoom in"),"+",()=>step(10)),menu);
     previewWrap.tabIndex=0;
     previewWrap.addEventListener("keydown",e=>{
       if (!e.ctrlKey || !["+","=","-","0"].includes(e.key)) return;
@@ -2017,20 +2277,27 @@ function mountSurface(context, { container }) {
     };
     const hostBack=container.closest(".core-plugin-view-pane")?.parentElement.querySelector(".core-back-button");
     back.onclick=()=>{
+      if (!previewWrap.hidden) return exitPreview();
       if(hostBack) hostBack.click();
       else if(documentMode && documents.hasDocument()) documents.back();
       else {switchMode(false);quickView(0);}
     };
-    quick.onclick = () => switchMode(false);
-    mode.onclick = () => switchMode(true);
+    quick.onclick = () => exitPreview(false);
+    mode.onclick = () => exitPreview(true);
     switchMode(false);
-    const exitPreview = () => {
+    const exitPreview = (active = documentMode) => {
+      if (!previewWrap.hidden) {
+        documents.panel.before(tabs);
+        printBtn.remove();
+        exportBtn.remove();
+        exportMenu.remove();
+      }
       previewWrap.hidden = true;
       tabs.hidden = false;
-      switchMode(documentMode);
+      switchMode(active);
       documents.panel.append(documents.diagnostics);
     };
-    editBtn.addEventListener("click", exitPreview);
+    editBtn.addEventListener("click", () => exitPreview());
     // Core's global Back button unwinds *section* history, which never
     // changes while inside this view — without this guard, Back on the
     // generated-report screen jumps straight past the builder to whatever
@@ -2088,7 +2355,7 @@ function mountSurface(context, { container }) {
         const properties = propertyCatalog
           .filter((p) => selectedPropKeys.has(p.key) && values[p.key] !== undefined)
           .map((p) => ({ label: p.label, value: String(values[p.key]) }));
-        return [{ title: o.title, type: showType.checked ? typeLabel(o.type) : "", blocks: normalizeHeadings(renderMarkdown(tiptapToMarkdown(o.content))), properties }];
+        return [{ title: o.title, type: showType.checked ? typeLabel(o.type) : "", blocks: normalizeHeadings(renderMarkdown(tiptapToMarkdown(o.content), true)), properties }];
       });
       const refs = [...new Set(sections.flatMap((s) => mediaRefsIn(s.blocks)))];
       const total = refs.length;
@@ -2119,6 +2386,7 @@ function mountSurface(context, { container }) {
       preview.dataset.links = String(documentMode ? model.pdfLinks !== false : quickLinks);
       const documentPages = await renderReport(model, result.uris, root);
       if (disposed) return;
+      exportSource = { model, uris: result.uris };
       preview.replaceChildren(documentPages);
       preview.scrollTop = 0;
 
@@ -2138,19 +2406,29 @@ function mountSurface(context, { container }) {
       printTitle = model.cover.title;
       preview.style.removeProperty("--ri-zoom");
       outline.replaceChildren();
-      if (documentMode) {
+      if (model.sections.length) {
         outline.append(el("h3", {className:"reportit-col-head", textContent:t("Document outline")}));
         model.sections.forEach((section, index) => {
-          const jump = el("button", {type:"button", className:"reportit-chip", textContent:section.title,
-            onclick: () => preview.querySelector("#rp-section-" + index)?.scrollIntoView({block:"start"})});
-          jump.style.marginInlineStart = Math.min(6, (section.depth || 1) - 1) * 12 + "px";
+          const number = section.number ?? String(index + 1);
+          const title = section.number && section.title.startsWith(number + " ") ? section.title.slice(number.length + 1) : section.title;
+          const jump = el("button", {type:"button", className:"reportit-chip", title:section.title,
+            onclick: () => {
+              outline.querySelector("[aria-current]")?.removeAttribute("aria-current");
+              jump.setAttribute("aria-current","true");
+              preview.querySelector("#rp-section-" + index)?.scrollIntoView({block:"start"});
+            }}, [el("span",{textContent:number}),el("span",{textContent:title})]);
+          if (!index) jump.setAttribute("aria-current","true");
+          jump.style.paddingInlineStart = 10 + Math.min(6, (section.depth || 1) - 1) * 12 + "px";
           outline.append(jump);
         });
       }
-      expand.hidden = !documentMode || !model.sections.length;
-      showOutline(!expand.hidden && shell.clientWidth >= 820);
+      expand.hidden = !model.sections.length;
+      showOutline(documentMode && !expand.hidden && shell.clientWidth >= 820);
       if (documentMode) pages.before(documents.diagnostics);
-      tabs.hidden = documents.panel.hidden = builder.hidden = true;
+      documents.panel.hidden = builder.hidden = true;
+      generateBtn.hidden = documents.status.hidden = documents.generate.hidden = true;
+      tabs.append(exportBtn, exportMenu, printBtn);
+      previewWrap.prepend(tabs);
       previewWrap.hidden = false;
       updateZoom();
       previewWrap.focus({preventScroll:true});
@@ -2314,6 +2592,10 @@ const styles = `
 .reportit-logo-preview { max-height: 26px; max-width: 90px; object-fit: contain; border: 1px solid var(--notible-border-subtle, var(--notible-border)); border-radius: 4px; }
 .reportit-preview-wrap { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .ri-zoom { display:flex; gap:4px; align-items:center; }
+.ri-bar .ri-export { display:inline-flex; align-items:center; gap:4px; }
+.ri-bar .ri-export svg { width:14px; height:14px; }
+.ri-export-menu { width:200px; }
+.ri-document-menu.ri-export-menu button.reportit-chip:last-child { color:inherit; }
 .ri-zoom .ri-document-menu { width:150px; max-height:50vh; overflow:auto; }
 .ri-zoom .ri-document-menu button.reportit-chip:last-child { color:inherit; }
 .ri-zoom-menu button.reportit-chip[aria-current=true] { color:var(--notible-accent); font-weight:600; }
@@ -2506,7 +2788,20 @@ const styles = `
 .ri-footer-card .reportit-select-mount { min-width:180px; }
 
 .ri-required { color:var(--notible-danger); }
-.ri-outline .reportit-chip { min-height:36px; padding:8px; }
+.ri-outline .reportit-chip { display:flex; align-items:center; gap:10px; min-height:38px; padding:8px; border:1px solid transparent; border-radius:8px; background:transparent; color:var(--notible-text); font-size:14px; }
+.ri-outline .reportit-chip span:first-child { color:var(--notible-muted); font-variant-numeric:tabular-nums; min-width:2ch; }
+.ri-outline .reportit-chip span:last-child { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ri-outline .reportit-chip:hover, .ri-zoom > button:hover { background:var(--notible-hover); }
+.ri-outline .reportit-chip[aria-current] { border-color:var(--notible-accent); font-weight:600; }
+.ri-bar .reportit-print { align-self:center; min-height:36px; padding:0 16px; border-radius:8px; font-size:14px; }
+.ri-bar .ri-export { border-color:var(--notible-border); padding:0 12px; }
+.reportit-preview-note { flex:1 1 200px; color:var(--notible-muted); font-size:12px; margin:0; }
+.reportit-preview-bar { padding:2px 0 6px; gap:16px; }
+.reportit-preview-bar .reportit-edit { color:var(--notible-text); font-size:13px; font-weight:600; }
+.ri-zoom { background:var(--ri-fill); border-radius:10px; padding:3px; gap:2px; margin-left:auto; }
+.ri-zoom > button.reportit-chip { border:none; background:transparent; color:var(--notible-text); min-height:30px; padding:0 10px; font-size:13px; font-weight:600; }
+.ri-zoom > button.reportit-chip:hover { background:var(--notible-background); }
+.ri-zoom > button:first-child { border-right:1px solid var(--notible-border); border-radius:6px 0 0 6px; }
 
 @container (max-width:1000px) {
   .reportit-shell .reportit-builder:not(.ri-library) { grid-template-columns:196px minmax(0,1fr) minmax(0,1.15fr); gap:20px 24px; }
@@ -2604,8 +2899,8 @@ const styles = `
 .rp-section-head.rp-compact .rp-section-props { margin-bottom:0; }
 .rp-diagram-slice { overflow:hidden; }
 .rp-diagram-columns { display:flex; align-items:start; justify-content:center; gap:8px; }
-.rp-diagram-columns::before { content:"→"; order:1; align-self:end; font:16pt system-ui; }
-.rp-diagram-columns > :last-child { order:2; }
+.rp-outgoing { overflow:hidden; }
+.rp-continues { display:block; text-align:center; font:600 10pt/22px system-ui; }
 .rp-diagram { display: block; margin: 6px auto 12px; max-width: 100%; max-height: 230mm; height: auto; object-fit: contain; }
 .rp-img-missing { margin: 6px 0 12px; color: #999; font-style: italic; font-size: 10pt; }
 .rp-rule { border: 0; border-top: 1px solid #ccc; margin: 24px 0; }
@@ -2638,7 +2933,7 @@ export default {
   manifest: {
     id: "notible.reportit",
     name: "ReportIt",
-    version: "0.10.1",
+    version: "0.11.0",
     apiVersion: "1.31",
     description: "Create a quick PDF report or build a reusable document from notes, templates and reader profiles.",
     author: "Notible",
@@ -2831,7 +3126,7 @@ const mappedFormats = ["text", "date", "list"];
 
 function mappedBlocks(node, layout, issue) {
   const { note } = node;
-  const rich = value => normalizeHeadings(renderMarkdown(value));
+  const rich = value => normalizeHeadings(renderMarkdown(value, true));
   if (!layout) return rich(note.body);
   if (layout.type !== "keyValue" || !Array.isArray(layout.rows)) {
     issue("layout", node);

@@ -18,6 +18,7 @@ import plugin, {
   mimeForExt,
   normalizeHeadings,
   parseInline,
+  markdownFromModel,
   renderMarkdown,
   splitInlineImages,
   reportModel,
@@ -124,6 +125,18 @@ assert.deepEqual(parseInline("an _emphasised_ word"), [{ kind: "text", text: "an
 const heading = renderMarkdown("# Title")[0];
 assert.deepEqual(heading, { kind: "heading", level: 1, inline: [{ kind: "text", text: "Title" }] });
 assert.equal(renderMarkdown("###### deep")[0].level, 6);
+
+const adjacent = ["**Survey**", "", "North", "South", "West", "East", "Centre"];
+const stored = JSON.stringify({ type: "doc", content: adjacent.map(text => ({ type: "paragraph", content: text ? [{ type: "text", text }] : [] })) });
+const six = renderMarkdown(tiptapToMarkdown(stored), true);
+assert.deepEqual(six.map(block => block.kind), Array(6).fill("para"));
+const exportedBody = blocks => markdownFromModel({ parts: ["body"], sections: [{ title: "Map", blocks }] }).markdown;
+assert.ok(exportedBody(six).endsWith(adjacent.filter(Boolean).join("\n\n") + "\n"));
+for (const marker of ["  ", "\\"]) {
+  const hard = renderMarkdown("North" + marker + "\nSouth", true);
+  assert.equal(hard[0].inline[1].kind, "break");
+  assert.ok(exportedBody(hard).endsWith("North  \nSouth\n"));
+}
 
 assert.deepEqual(renderMarkdown("just a paragraph")[0], { kind: "para", inline: [{ kind: "text", text: "just a paragraph" }] });
 assert.equal(renderMarkdown("line one\nline two")[0].inline.map((s) => s.text).join(""), "line one line two", "soft-wrapped lines join into one paragraph");
