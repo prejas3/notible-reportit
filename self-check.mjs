@@ -882,3 +882,101 @@ import { builderModel, importDocument } from "./main.js";
   assert.deepEqual(model().parts,["body","contents"]);
   console.log("Builder numbering, repeat, profile, history and part order passed");
 }
+
+// NO-388: block-type hiding rules, document properties and the job-note case.
+import { blocksIn, hideBlocks, documentPropertyKeys, BLOCK_KINDS } from "./main.js";
+{
+  const fence = "```";
+  const jobBody = [
+    "## Description",
+    "Copies the harbour ledger to the archive every half hour and keeps the last seven runs.",
+    fence + "sql", "SELECT * FROM ledger WHERE day = today;", fence,
+    "Between the queries the archive is checked for space.",
+    fence + "xml", "<job><step>copy</step></job>", fence,
+    fence + "mermaid", "flowchart LR", "  A --> B", fence,
+    fence + "compare", "old", "=====", "new", fence,
+    fence + "notible", "type: task", fence,
+    fence, "plain code", fence,
+    "![shot](media/11111111-2222-3333-4444-555555555555.png)",
+    "Inline![pic](media/11111111-2222-3333-4444-555555555556.png)text",
+    "> A quoted remark",
+    "> on two lines",
+    "---",
+    "| A | B |", "| --- | --- |", "| 1 | 2 |",
+    "- [ ] open item", "  continued", "- [x] done item", "- plain item",
+    "::: columns", "left side", "right side", ":::",
+    "## Notes",
+    "Closing paragraph.",
+    "",
+    journal("Ledger", "Archive"),
+  ].join("\n");
+  const kinds = text => blocksIn(text).map(b => b.kind + (b.lang ? ":" + b.lang : ""));
+  const all = kinds(jobBody);
+  for (const kind of BLOCK_KINDS) assert.ok(all.some(k => k.split(":")[0] === kind), "fixture has " + kind);
+  const headings = text => renderMarkdown(text).filter(b => b.kind === "heading").length;
+  const blockCount = text => renderMarkdown(text).length;
+  for (const kind of BLOCK_KINDS) {
+    const { text, removed } = hideBlocks(jobBody, [{ type: "block", block: kind }]);
+    assert.ok(removed > 0, kind + " removed");
+    const left = kinds(text);
+    assert.ok(!left.some(k => k.split(":")[0] === kind), kind + " gone");
+    assert.equal(left.length, all.length - all.filter(k => k.split(":")[0] === kind).length, kind + " leaves the rest");
+    assert.equal(headings(text), headings(jobBody), kind + " keeps headings");
+    assert.ok(!renderMarkdown(text).some(b => b.kind === "para" && !b.inline.length), kind + " leaves no empty paragraph");
+    assert.ok(blockCount(text) <= blockCount(jobBody), kind + " adds no blocks");
+  }
+  // By language: sql goes, xml and the plain block stay; Mermaid is not a code block.
+  const sqlOnly = kinds(hideBlocks(jobBody, [{ type: "block", block: "code", lang: "sql" }]).text);
+  assert.ok(!sqlOnly.includes("code:sql") && sqlOnly.includes("code:xml") && sqlOnly.includes("code"));
+  const noCode = kinds(hideBlocks(jobBody, [{ type: "block", block: "code" }]).text);
+  assert.ok(noCode.includes("mermaid:mermaid") && noCode.includes("compare:compare") && noCode.includes("query:notible"));
+  assert.ok(!noCode.some(k => k.startsWith("code")));
+  // No gap merges two paragraphs, and a hidden checklist item keeps its list whole.
+  const split = renderMarkdown(hideBlocks("one\n" + fence + "sql\nx\n" + fence + "\ntwo", [{ type: "block", block: "code" }]).text);
+  assert.deepEqual(split.map(b => b.kind), ["para", "para"]);
+  const list = renderMarkdown(hideBlocks("- a\n- [ ] b\n  more\n- c", [{ type: "block", block: "task" }]).text);
+  assert.equal(list.length, 1);
+  assert.deepEqual(list[0].items.map(i => i.inline[0].text), ["a", "c"]);
+  assert.equal(hideBlocks(jobBody, []).text, jobBody);
+  assert.equal(hideBlocks("Inline![pic](media/x.png)text", [{ type: "block", block: "image" }]).text, "Inline text");
+
+  const job = { id: "job", type: "note", title: "Nightly ledger export", content: jobBody,
+    props: { kind: "job", cf_sched: "30 min", owner: "Iris", _customFields: [{ key: "cf_sched", label: "Scheduled" }] } };
+  const keys = documentPropertyKeys([{ fields: job.props }]);
+  assert.deepEqual([...keys], [["kind", "Kind"], ["cf_sched", "Scheduled"], ["owner", "Owner"]]);
+  const doc = { title: "Jobs", items: [{ uid: "j", noteId: "job", children: [] }], properties: ["cf_sched"],
+    profiles: { client: { name: "Klient", allow: [], rules: [{ type: "block", block: "code" }] } }, profile: "client" };
+  const section = d => builderModel(d, [job]).model.sections[0];
+  const text = s => JSON.stringify(s.blocks);
+  const client = section(doc);
+  assert.deepEqual(client.properties, [{ label: "Scheduled", value: "30 min" }]);
+  assert.match(text(client), /harbour ledger/);
+  assert.doesNotMatch(text(client), /SELECT|<job>|plain code/);
+  assert.match(text(client), /flowchart/, "Mermaid stays unless its own rule hides it");
+  const full = section({ ...doc, profile: "" });
+  assert.deepEqual(full.properties, [{ label: "Scheduled", value: "30 min" }]);
+  assert.match(text(full), /SELECT/);
+  assert.match(text(full), /<job>/);
+  // A template row from props.X prints the value once, and the field rule hides both.
+  const layouts = { job: { type: "keyValue", width: 30, rows: [
+    { id: "r1", label: "When", from: "props.cf_sched" }, { id: "r2", label: "What", from: "section.Description" }] } };
+  const templated = section({ ...doc, layouts });
+  assert.deepEqual(templated.properties, []);
+  assert.equal(templated.blocks[0].rows[0].label, "When");
+  assert.doesNotMatch(text(templated), /SELECT/, "section rows read the stripped body");
+  assert.match(text(templated), /harbour ledger/);
+  const fieldHidden = { ...doc, layouts, profiles: { client: { ...doc.profiles.client, rules: [{ type: "field", name: "cf_sched" }] } } };
+  assert.deepEqual(section(fieldHidden).blocks[0].rows.map(r => r.label), ["What"]);
+  assert.deepEqual(section({ ...fieldHidden, layouts: undefined }).properties, []);
+  // Documents saved before 0.9.0 have no property list and print as before.
+  const old = { ...doc, profile: "" };
+  delete old.properties;
+  assert.deepEqual(section(old).properties, []);
+  assert.match(text(section(old)), /SELECT/);
+  // Core's columns block prints as two cells, not as raw ::: markers.
+  const cols = renderMarkdown("before\n::: columns\nLeft *cell*\n\nRight cell\n:::\nafter");
+  assert.deepEqual(cols.map(b => b.kind), ["para", "columns", "para"]);
+  assert.equal(cols[1].cells.length, 2);
+  assert.ok(!JSON.stringify(cols).includes(":::"));
+  console.log("NO-388 block hiding, document properties and the job-note case passed");
+}
